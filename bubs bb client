@@ -30,7 +30,6 @@ local autoParryEnabled = true
 local triggerBotEnabled = false
 local triggerBotKey = Enum.KeyCode.T
 local waitingForTriggerKey = false
-local testModeEnabled = false
 local velocityCheckEnabled = false
 local velocityCheckMode = "GUI" -- "GUI" or "On Screen"
 local antiCurveEnabled = true
@@ -60,8 +59,8 @@ local MAX_COOLDOWN = 1.0
 local parryCooldown = 0.09
 
 local TRIGGER_BOT_RANGE = 400.0
-local TRIGGER_BOT_RATE_PER_SEC = 350000
-local TRIGGER_BOT_MAX_BURST_PER_FRAME = 2500
+local TRIGGER_BOT_RATE_PER_SEC = 250000
+local TRIGGER_BOT_MAX_BURST_PER_FRAME = 10000
 local triggerBotAccum = 0
 
 local COLOR_PRESETS = {
@@ -1249,7 +1248,7 @@ end
 
 -- PAGE 1: Auto Parry
 local pParry = pages["AutoParry"]
-local apCard, setAutoParryMasterUI = makeRedCard(pParry, "Auto Parry", "⚔", 16, 14, 290, 295, autoParryEnabled, function(v)
+local apCard, setAutoParryMasterUI = makeRedCard(pParry, "Auto Parry", "⚔", 16, 14, 290, 270, autoParryEnabled, function(v)
 	autoParryEnabled = v
 	refreshCombatUI()
 	showNotify("Auto Parry: " .. (v and "ON" or "OFF"), v and RED_THEME.AccentGreen or RED_THEME.TextMuted)
@@ -1261,44 +1260,38 @@ local setAntiCurveUI = makeRedCheckbox(apCard, "Anti-Curve Check", 46, antiCurve
 	showNotify("Anti-Curve: " .. (v and "ON" or "OFF"), RED_THEME.Accent)
 end)
 
-local setTestModeUI = makeRedCheckbox(apCard, "Highlight Test Mode", 74, testModeEnabled, function(v)
-	testModeEnabled = v
-	refreshCombatUI()
-	showNotify("Test Mode: " .. (v and "ON" or "OFF"), v and RED_THEME.AccentGreen or RED_THEME.TextMuted)
-end)
-
-local setClickMethodUI = makeRedCycleRow(apCard, "Input Key/Click", 106, activeClickMethod, function()
+local setClickMethodUI = makeRedCycleRow(apCard, "Input Key/Click", 78, activeClickMethod, function()
 	clickMethodIndex = (clickMethodIndex % #CLICK_METHODS) + 1
 	activeClickMethod = CLICK_METHODS[clickMethodIndex]
 	refreshCombatUI()
 	showNotify("Input: " .. activeClickMethod, RED_THEME.Accent)
 end)
 
-local setParryMethodUI = makeRedCycleRow(apCard, "Parry Engine", 136, activeParryMethod, function()
+local setParryMethodUI = makeRedCycleRow(apCard, "Parry Engine", 108, activeParryMethod, function()
 	methodIndex = (methodIndex % #PARRY_METHODS) + 1
 	activeParryMethod = PARRY_METHODS[methodIndex]
 	refreshCombatUI()
 	showNotify("Engine: " .. activeParryMethod, RED_THEME.Accent)
 end)
 
-local setDistSliderUI, isDistSliding = makeRedSlider(apCard, "Parry Dist", 170, MIN_DIST, MAX_DIST, distanceThreshold, "%.1f", function(val)
+local setDistSliderUI, isDistSliding = makeRedSlider(apCard, "Parry Dist", 142, MIN_DIST, MAX_DIST, distanceThreshold, "%.1f", function(val)
 	distanceThreshold = math.floor(val * 10 + 0.5) / 10
 	setDistSliderUI(distanceThreshold)
 end)
 
-local setCooldownSliderUI = makeRedSlider(apCard, "Cooldown", 198, MIN_COOLDOWN, MAX_COOLDOWN, parryCooldown, "%.2fs", function(val)
+local setCooldownSliderUI = makeRedSlider(apCard, "Cooldown", 170, MIN_COOLDOWN, MAX_COOLDOWN, parryCooldown, "%.2fs", function(val)
 	parryCooldown = math.floor(val * 100 + 0.5) / 100
 	setCooldownSliderUI(parryCooldown)
 end)
 
-local setSpeedDivSliderUI = makeRedSlider(apCard, "Speed Sens", 226, 0.5, 2.0, speedDivisorMultiplier, "%.2fx", function(val)
+local setSpeedDivSliderUI = makeRedSlider(apCard, "Speed Sens", 198, 0.5, 2.0, speedDivisorMultiplier, "%.2fx", function(val)
 	speedDivisorMultiplier = math.floor(val * 100 + 0.5) / 100
 	setSpeedDivSliderUI(speedDivisorMultiplier)
 end)
 
 local ResetTimingBtn = Instance.new("TextButton")
 ResetTimingBtn.Size = UDim2.new(1, -24, 0, 28)
-ResetTimingBtn.Position = UDim2.new(0, 12, 0, 258)
+ResetTimingBtn.Position = UDim2.new(0, 12, 0, 230)
 ResetTimingBtn.BackgroundColor3 = RED_THEME.BgControl
 ResetTimingBtn.Text = "Reset Timing Defaults"
 ResetTimingBtn.TextColor3 = RED_THEME.TextMain
@@ -1335,7 +1328,7 @@ local tbDesc = Instance.new("TextLabel")
 tbDesc.Size = UDim2.new(1, -24, 0, 44)
 tbDesc.Position = UDim2.new(0, 12, 0, 46)
 tbDesc.BackgroundTransparency = 1
-tbDesc.Text = "High-rate parry burst within 400 studs while target highlight is active."
+tbDesc.Text = "Spams parry at 250 KPS while your character is highlighted."
 tbDesc.TextColor3 = RED_THEME.TextMuted
 tbDesc.TextSize = 12
 tbDesc.TextWrapped = true
@@ -1459,7 +1452,6 @@ refreshCombatUI = function()
 	if setVelMasterUI then setVelMasterUI(velocityCheckEnabled) end
 	setAntiCurveUI(antiCurveEnabled)
 	setCurveTrackUI(antiCurveEnabled)
-	setTestModeUI(testModeEnabled)
 	setVelocityModeUI(velocityCheckMode)
 	if triggerBotKeyButton and not waitingForTriggerKey then
 		triggerBotKeyButton.Text = "Hotkey: " .. triggerBotKey.Name .. " (click to bind)"
@@ -1676,7 +1668,6 @@ end)
 ConfirmYesBtn.MouseButton1Click:Connect(function()
 	isUnloaded = true
 	triggerBotEnabled = false
-	testModeEnabled = false
 	velocityCheckEnabled = false
 	for _, conn in ipairs(connections) do
 		if conn and conn.Connected then
@@ -2003,23 +1994,8 @@ local function triggerGameParry(methodName, bypassCooldown)
 	return false
 end
 
-local function stepTriggerBot(dt, balls, rootPos)
-	if not triggerBotEnabled or not isPlayerHighlighted or not canParryCharacter() or not rootPos then
-		triggerBotAccum = 0
-		return false
-	end
-
-	local ballInRange = false
-	for _, ball in ipairs(balls) do
-		if ball and ball.Parent then
-			if (rootPos - ball.Position).Magnitude <= TRIGGER_BOT_RANGE then
-				ballInRange = true
-				break
-			end
-		end
-	end
-
-	if not ballInRange then
+local function stepTriggerBot(dt)
+	if not triggerBotEnabled or not isPlayerHighlighted or not character or not character.Parent or not humanoidRootPart or not humanoidRootPart.Parent then
 		triggerBotAccum = 0
 		return false
 	end
@@ -2054,10 +2030,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 
 	if not character or not character.Parent or not humanoidRootPart or not humanoidRootPart.Parent then
 		setRingVisible(false)
-		if testModeEnabled and autoParryEnabled then
-			autoParryEnabled = false
-			setAutoParryUI(false)
-		end
 		prevHighlighted = isPlayerHighlighted
 		return
 	end
@@ -2067,27 +2039,9 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	local balls = getRealBalls()
 	local pingMs = getPingMs()
 	local pingSec = math.clamp(pingMs / 1000, 0.015, 0.35)
-
-	if testModeEnabled then
-		if isPlayerHighlighted then
-			if not prevHighlighted then
-				testParriedThisHighlight = false
-			end
-			if not autoParryEnabled then
-				autoParryEnabled = true
-				setAutoParryUI(true)
-			end
-		else
-			if testParriedThisHighlight or autoParryEnabled then
-				autoParryEnabled = false
-				setAutoParryUI(false)
-				testParriedThisHighlight = false
-			end
-		end
-	end
 	prevHighlighted = isPlayerHighlighted
 
-	stepTriggerBot(dt, balls, rootPos)
+	stepTriggerBot(dt)
 
 	local closestBall = nil
 	local closestDist = math.huge
@@ -2104,7 +2058,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			local effectiveSpeed = math.max(speed, closingSpeed)
 
 			local targetAttr = tostring(ball:GetAttribute("target") or ball:GetAttribute("Target") or ball:GetAttribute("BallTarget") or "")
-			local isTargetMe = (targetAttr == player.Name) or (targetAttr == tostring(player)) or (targetAttr == player.DisplayName) or (testModeEnabled and isPlayerHighlighted)
+			local isTargetMe = (targetAttr == player.Name) or (targetAttr == tostring(player)) or (targetAttr == player.DisplayName)
 
 			if targetAttr ~= state.lastTarget then
 				state.lastTarget = targetAttr
@@ -2149,9 +2103,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			if readyToParry then
 				if triggerGameParry(activeParryMethod, false) then
 					state.parriedForTarget = true
-					if testModeEnabled then
-						testParriedThisHighlight = true
-					end
 				end
 			end
 		else
@@ -2164,7 +2115,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			and computeSpeedBasedDistance(closestSpeed, closestSpeed, pingMs, dt)
 			or 18.0
 		local targetSliderDist = desiredAutoDist or fallbackDist
-		local rate = testModeEnabled and 0.90 or 0.28
+		local rate = 0.28
 		local smoothed = distanceThreshold + (targetSliderDist - distanceThreshold) * rate
 		setDetectionDistance(smoothed)
 	end
