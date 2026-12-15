@@ -1,0 +1,2888 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local Debris = game:GetService("Debris")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local character = player.Character
+local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
+
+-- ============================================================================
+-- THEMES (Black & Red <-> Purple & Green)
+-- ============================================================================
+local THEMES = {
+	RedBlack = {
+		Name = "Black & Red",
+		BgMain = Color3.fromRGB(14, 14, 16),
+		BgTop = Color3.fromRGB(18, 18, 21),
+		BgCard = Color3.fromRGB(21, 21, 25),
+		BgRow = Color3.fromRGB(27, 27, 32),
+		BgControl = Color3.fromRGB(36, 36, 42),
+		Border = Color3.fromRGB(48, 48, 56),
+		Accent = Color3.fromRGB(235, 32, 32),
+		AccentSecondary = Color3.fromRGB(165, 22, 22),
+		AccentGreen = Color3.fromRGB(46, 196, 112),
+		TextMain = Color3.fromRGB(238, 238, 242),
+		TextMuted = Color3.fromRGB(132, 134, 144),
+		TextDim = Color3.fromRGB(92, 94, 104),
+		Danger = Color3.fromRGB(190, 30, 30),
+		BrandRich = '<font color="#EB2020">BUBS </font><font color="#9E1B1E">PARRY</font>',
+	},
+	PurpleGreen = {
+		Name = "Purple & Green",
+		BgMain = Color3.fromRGB(15, 13, 24),
+		BgTop = Color3.fromRGB(20, 17, 33),
+		BgCard = Color3.fromRGB(26, 21, 43),
+		BgRow = Color3.fromRGB(34, 27, 56),
+		BgControl = Color3.fromRGB(44, 35, 72),
+		Border = Color3.fromRGB(88, 64, 145),
+		Accent = Color3.fromRGB(46, 224, 132),        -- Neon Emerald Green
+		AccentSecondary = Color3.fromRGB(156, 86, 255), -- Vivid Violet Purple
+		AccentGreen = Color3.fromRGB(46, 224, 132),
+		TextMain = Color3.fromRGB(242, 240, 252),
+		TextMuted = Color3.fromRGB(162, 152, 194),
+		TextDim = Color3.fromRGB(112, 102, 145),
+		Danger = Color3.fromRGB(215, 58, 78),
+		BrandRich = '<font color="#9C56FF">BUBS </font><font color="#2EE084">PARRY</font>',
+	},
+}
+
+local currentThemeKey = "RedBlack"
+local activeTheme = THEMES[currentThemeKey]
+
+-- ============================================================================
+-- CORE STATE
+-- ============================================================================
+local autoParryEnabled = true
+local impEnabled = false -- Standalone Improved Auto Parry (Velocity Prediction)
+local apPingFpsOptimizerEnabled = true -- AP Ping + FPS Optimizer for both Auto Parries
+local triggerBotEnabled = false
+local triggerBotKey = Enum.KeyCode.T
+local waitingForTriggerKey = false
+local velocityCheckEnabled = false
+local velocityCheckMode = "GUI" -- "GUI" or "On Screen"
+local antiCurveEnabled = true
+local whiteShieldGuardEnabled = true
+
+local visualRingEnabled = true
+local bubbleModeEnabled = true
+local matchHighlightColor = true
+
+local CLICK_METHODS = { "F Key", "Mouse Left Click" }
+local clickMethodIndex = 1
+local activeClickMethod = CLICK_METHODS[clickMethodIndex]
+
+local PARRY_METHODS = { "OldMethod", "InputSpam", "GuiClick", "Achaotic", "ClosetGG" }
+local methodIndex = 1
+local activeParryMethod = PARRY_METHODS[methodIndex]
+
+local MIN_DIST = 0.2
+local MAX_DIST = 350.0
+local AUTO_DETECT_MIN = 8.0
+local AUTO_DETECT_MAX = 350.0
+local distanceThreshold = 18.0
+local speedDivisorMultiplier = 1.0
+
+local MIN_COOLDOWN = -1.0
+local MAX_COOLDOWN = 1.0
+local parryCooldown = 0.09
+local impCooldown = 0.05 -- Standalone IMP cooldown (-1.0 to +1.0)
+
+local TRIGGER_BOT_RANGE = 400.0
+local TRIGGER_BOT_RATE_PER_SEC = 250000
+local TRIGGER_BOT_MAX_BURST_PER_FRAME = 12
+local triggerBotAccum = 0
+
+local COLOR_PRESETS = {
+	{ name = "Cyan", color = Color3.fromRGB(0, 175, 255) },
+	{ name = "Yellow", color = Color3.fromRGB(255, 225, 45) },
+	{ name = "Red", color = Color3.fromRGB(255, 65, 65) },
+	{ name = "Green", color = Color3.fromRGB(55, 225, 115) },
+	{ name = "Purple", color = Color3.fromRGB(175, 85, 255) },
+	{ name = "White", color = Color3.fromRGB(245, 245, 250) },
+}
+local colorIndex = 1
+local customRingColor = COLOR_PRESETS[colorIndex].color
+
+local PARRY_KEY = Enum.KeyCode.F
+local PARRY_KEY_HEX = 0x46
+local lastParryTime = 0
+local lastImpParryTime = 0
+local notifyToken = 0
+local isUnloaded = false
+
+-- Live telemetry & smoothed FPS tracking
+local totalParryActivations = 0
+local totalKeystrokesSent = 0
+local smoothedFps = 120
+
+local connections = {}
+local trackedHighlights = {}
+local ballStateCache = {}
+local isPlayerHighlighted = false
+local activeHighlightColor = nil
+local blockButton = nil
+
+local setDetectionDistance
+local setParryCooldown
+local setImpCooldown
+local refreshCombatUI
+local refreshVisualsUI
+local refreshExploitsUI
+local refreshConfigUI
+local applyTheme
+local setTriggerBotUI
+local triggerBotKeyButton
+
+-- ============================================================================
+-- CONFIG SYSTEM (Up to 5 Named Slots + Disk Persistence)
+-- ============================================================================
+local CONFIG_FILE_NAME = "BubsBBClient_Configs_v4.json"
+local MAX_CONFIG_SLOTS = 5
+local savedConfigs = {} -- array of { name = string, data = table }
+local pendingDeleteIndex = nil
+
+local function persistConfigsToDisk()
+	if typeof(writefile) == "function" then
+		pcall(function()
+			writefile(CONFIG_FILE_NAME, HttpService:JSONEncode(savedConfigs))
+		end)
+	end
+end
+
+local function loadConfigsFromDisk()
+	if typeof(isfile) == "function" and typeof(readfile) == "function" then
+		pcall(function()
+			if isfile(CONFIG_FILE_NAME) then
+				local decoded = HttpService:JSONDecode(readfile(CONFIG_FILE_NAME))
+				if type(decoded) == "table" then
+					savedConfigs = {}
+					for i = 1, math.min(#decoded, MAX_CONFIG_SLOTS) do
+						local item = decoded[i]
+						if type(item) == "table" and type(item.name) == "string" and type(item.data) == "table" then
+							table.insert(savedConfigs, item)
+						end
+					end
+				end
+			end
+		end)
+	end
+end
+
+loadConfigsFromDisk()
+
+local function captureCurrentConfigData()
+	return {
+		autoParryEnabled = autoParryEnabled,
+		impEnabled = impEnabled,
+		apPingFpsOptimizerEnabled = apPingFpsOptimizerEnabled,
+		triggerBotEnabled = triggerBotEnabled,
+		triggerBotKey = triggerBotKey.Name,
+		velocityCheckEnabled = velocityCheckEnabled,
+		velocityCheckMode = velocityCheckMode,
+		antiCurveEnabled = antiCurveEnabled,
+		whiteShieldGuardEnabled = whiteShieldGuardEnabled,
+		visualRingEnabled = visualRingEnabled,
+		bubbleModeEnabled = bubbleModeEnabled,
+		matchHighlightColor = matchHighlightColor,
+		clickMethodIndex = clickMethodIndex,
+		methodIndex = methodIndex,
+		distanceThreshold = distanceThreshold,
+		speedDivisorMultiplier = speedDivisorMultiplier,
+		parryCooldown = parryCooldown,
+		impCooldown = impCooldown,
+		colorIndex = colorIndex,
+		themeKey = currentThemeKey,
+	}
+end
+
+local function applyConfigData(data)
+	if type(data) ~= "table" then return end
+	if type(data.autoParryEnabled) == "boolean" then autoParryEnabled = data.autoParryEnabled end
+	if type(data.impEnabled) == "boolean" then impEnabled = data.impEnabled end
+	if type(data.apPingFpsOptimizerEnabled) == "boolean" then apPingFpsOptimizerEnabled = data.apPingFpsOptimizerEnabled end
+	if type(data.triggerBotEnabled) == "boolean" then triggerBotEnabled = data.triggerBotEnabled end
+	if type(data.triggerBotKey) == "string" and Enum.KeyCode[data.triggerBotKey] then
+		triggerBotKey = Enum.KeyCode[data.triggerBotKey]
+	end
+	if type(data.velocityCheckEnabled) == "boolean" then velocityCheckEnabled = data.velocityCheckEnabled end
+	if type(data.velocityCheckMode) == "string" then velocityCheckMode = data.velocityCheckMode end
+	if type(data.antiCurveEnabled) == "boolean" then antiCurveEnabled = data.antiCurveEnabled end
+	if type(data.whiteShieldGuardEnabled) == "boolean" then whiteShieldGuardEnabled = data.whiteShieldGuardEnabled end
+	if type(data.visualRingEnabled) == "boolean" then visualRingEnabled = data.visualRingEnabled end
+	if type(data.bubbleModeEnabled) == "boolean" then bubbleModeEnabled = data.bubbleModeEnabled end
+	if type(data.matchHighlightColor) == "boolean" then matchHighlightColor = data.matchHighlightColor end
+
+	if type(data.clickMethodIndex) == "number" and CLICK_METHODS[data.clickMethodIndex] then
+		clickMethodIndex = data.clickMethodIndex
+		activeClickMethod = CLICK_METHODS[clickMethodIndex]
+	end
+	if type(data.methodIndex) == "number" and PARRY_METHODS[data.methodIndex] then
+		methodIndex = data.methodIndex
+		activeParryMethod = PARRY_METHODS[methodIndex]
+	end
+	if type(data.distanceThreshold) == "number" then
+		distanceThreshold = math.clamp(data.distanceThreshold, MIN_DIST, MAX_DIST)
+	end
+	if type(data.speedDivisorMultiplier) == "number" then
+		speedDivisorMultiplier = math.clamp(data.speedDivisorMultiplier, 0.5, 2.0)
+	end
+	if type(data.parryCooldown) == "number" then
+		parryCooldown = math.clamp(data.parryCooldown, MIN_COOLDOWN, MAX_COOLDOWN)
+	end
+	if type(data.impCooldown) == "number" then
+		impCooldown = math.clamp(data.impCooldown, MIN_COOLDOWN, MAX_COOLDOWN)
+	end
+	if type(data.colorIndex) == "number" and COLOR_PRESETS[data.colorIndex] then
+		colorIndex = data.colorIndex
+		customRingColor = COLOR_PRESETS[colorIndex].color
+	end
+	if type(data.themeKey) == "string" and THEMES[data.themeKey] and data.themeKey ~= currentThemeKey then
+		if applyTheme then applyTheme(data.themeKey) end
+	end
+
+	if refreshCombatUI then refreshCombatUI() end
+	if refreshVisualsUI then refreshVisualsUI() end
+	if refreshExploitsUI then refreshExploitsUI() end
+end
+
+-- ============================================================================
+-- PARRY REMOTE HOOKS
+-- ============================================================================
+local parryFetchState = {
+	ParryFunction = nil,
+	ParryRemote = nil,
+	ParryIndex = 0.500,
+	hookedRemotes = {},
+	hookedMetatables = {},
+}
+
+local function isValidRemoteArgs(args)
+	return #args == 7
+		and type(args[2]) == "string"
+		and type(args[3]) == "number"
+		and typeof(args[4]) == "CFrame"
+		and type(args[5]) == "table"
+		and type(args[6]) == "table"
+		and type(args[7]) == "boolean"
+end
+
+local function hookRemoteForReplay(remote)
+	if not remote or parryFetchState.hookedRemotes[remote] then return end
+	if typeof(getrawmetatable) ~= "function" or typeof(setreadonly) ~= "function" then return end
+
+	local ok, mt = pcall(getrawmetatable, remote)
+	if not ok or not mt or parryFetchState.hookedMetatables[mt] then return end
+	parryFetchState.hookedMetatables[mt] = true
+
+	pcall(function()
+		setreadonly(mt, false)
+		local originalIndex = mt.__index
+		mt.__index = function(self, key)
+			if (key == "FireServer" and self:IsA("RemoteEvent"))
+				or (key == "InvokeServer" and self:IsA("RemoteFunction")) then
+				return function(selfArg, ...)
+					local args = { ... }
+					if isValidRemoteArgs(args) and not parryFetchState.hookedRemotes[self] then
+						parryFetchState.hookedRemotes[self] = args
+					end
+					return originalIndex(self, key)(selfArg, unpack(args))
+				end
+			end
+			return originalIndex(self, key)
+		end
+		setreadonly(mt, true)
+	end)
+end
+
+local function fetchParryAssets()
+	if typeof(getgc) == "function" and typeof(debug) == "table" and typeof(debug.getupvalues) == "function" then
+		pcall(function()
+			for _, value in pairs(getgc(true)) do
+				if type(value) == "function" and (typeof(islclosure) ~= "function" or islclosure(value)) then
+					local okUp, upvalues = pcall(debug.getupvalues, value)
+					if okUp and type(upvalues) == "table" and #upvalues == 9
+						and typeof(upvalues[1]) == "Instance"
+						and type(upvalues[5]) == "table"
+						and type(upvalues[8]) == "string" then
+						parryFetchState.ParryFunction = value
+					end
+				elseif type(value) == "table" then
+					local v4, v5 = rawget(value, 2), rawget(value, 3)
+					if not parryFetchState.ParryRemote and type(v4) == "function" and type(v5) == "string" and type(rawget(value, 0)) == "table" then
+						if string.len(v5) >= 36 and string.sub(v5, 9, 9) == "-" then
+							local packages = ReplicatedStorage:FindFirstChild("Packages")
+							local netPkg = packages and packages:FindFirstChild("_Index")
+								and packages._Index:FindFirstChild("sleitnick_net@0.1.0")
+								and packages._Index["sleitnick_net@0.1.0"]:FindFirstChild("net")
+							if netPkg then
+								local okName, encoded = pcall(v4, string.gsub(v5, "-", ""), v5)
+								if okName and type(encoded) == "string" then
+									parryFetchState.ParryRemote = netPkg:FindFirstChild("RE/" .. encoded)
+								end
+							end
+						end
+					end
+				end
+				if parryFetchState.ParryFunction and parryFetchState.ParryRemote then
+					break
+				end
+			end
+		end)
+	end
+
+	pcall(function()
+		for _, child in ipairs(ReplicatedStorage:GetChildren()) do
+			if child:IsA("RemoteEvent") or child:IsA("RemoteFunction") then
+				hookRemoteForReplay(child)
+			end
+		end
+	end)
+end
+
+task.spawn(fetchParryAssets)
+
+table.insert(connections, ReplicatedStorage.ChildAdded:Connect(function(child)
+	if child:IsA("RemoteEvent") or child:IsA("RemoteFunction") then
+		hookRemoteForReplay(child)
+	end
+end))
+
+-- ============================================================================
+-- VISUAL RING & BUBBLE
+-- ============================================================================
+local RING_SEGMENTS = 64
+local RING_THICKNESS = 0.26
+local RING_HEIGHT = 0.12
+local lastRingPos = nil
+local lastRingRadius = -1
+local lastRingColor = nil
+local lastRingBubble = nil
+local lastRingEnabled = nil
+
+local ringFolder = Instance.new("Folder")
+ringFolder.Name = "AutoParryVisualRing"
+ringFolder.Parent = Workspace
+
+local ringSegments = {}
+for i = 1, RING_SEGMENTS do
+	local seg = Instance.new("Part")
+	seg.Name = "RingSegment_" .. i
+	seg.Anchored = true
+	seg.CanCollide = false
+	seg.CanTouch = false
+	seg.CanQuery = false
+	seg.CastShadow = false
+	seg.Material = Enum.Material.Neon
+	seg.Color = customRingColor
+	seg.Transparency = 0.12
+	seg.Size = Vector3.new(RING_THICKNESS, RING_HEIGHT, 1)
+	seg.Parent = ringFolder
+	ringSegments[i] = seg
+end
+
+local bubblePart = Instance.new("Part")
+bubblePart.Name = "VisualDetectionBubble"
+bubblePart.Shape = Enum.PartType.Ball
+bubblePart.Anchored = true
+bubblePart.CanCollide = false
+bubblePart.CanTouch = false
+bubblePart.CanQuery = false
+bubblePart.CastShadow = false
+bubblePart.Material = Enum.Material.ForceField
+bubblePart.Color = customRingColor
+bubblePart.Transparency = 0.78
+bubblePart.Size = Vector3.new(distanceThreshold * 2, distanceThreshold * 2, distanceThreshold * 2)
+bubblePart.Parent = ringFolder
+
+local function getEffectiveVisualColor()
+	if matchHighlightColor and isPlayerHighlighted and activeHighlightColor then
+		return activeHighlightColor
+	end
+	return customRingColor
+end
+
+local function setRingVisible(visible)
+	if lastRingEnabled == visible and lastRingBubble == bubbleModeEnabled then
+		return
+	end
+	lastRingEnabled = visible
+	lastRingBubble = bubbleModeEnabled
+
+	if not visible then
+		for _, seg in ipairs(ringSegments) do
+			seg.Transparency = 1
+		end
+		bubblePart.Transparency = 1
+		return
+	end
+
+	if bubbleModeEnabled then
+		bubblePart.Transparency = 0.78
+		for _, seg in ipairs(ringSegments) do
+			seg.Transparency = 0.14
+		end
+	else
+		bubblePart.Transparency = 1
+		for _, seg in ipairs(ringSegments) do
+			seg.Transparency = 0.12
+		end
+	end
+end
+
+local function updateVisualRing(centerPos, radius)
+	if not visualRingEnabled or not centerPos then
+		setRingVisible(false)
+		return
+	end
+
+	setRingVisible(true)
+	local color = getEffectiveVisualColor()
+
+	if lastRingPos and lastRingColor == color and math.abs(lastRingRadius - radius) < 0.05 and (centerPos - lastRingPos).Magnitude < 0.08 then
+		return
+	end
+
+	lastRingPos = centerPos
+	lastRingRadius = radius
+	lastRingColor = color
+
+	local groundY = centerPos.Y - 2.6
+	local segLen = math.max(0.1, (2 * math.pi * radius) / RING_SEGMENTS + 0.08)
+
+	for i = 1, RING_SEGMENTS do
+		local a1 = ((i - 1) / RING_SEGMENTS) * math.pi * 2
+		local a2 = (i / RING_SEGMENTS) * math.pi * 2
+		local midAngle = (a1 + a2) * 0.5
+
+		local x = centerPos.X + math.cos(midAngle) * radius
+		local z = centerPos.Z + math.sin(midAngle) * radius
+		local segPos = Vector3.new(x, groundY, z)
+
+		local seg = ringSegments[i]
+		seg.Color = color
+		seg.Size = Vector3.new(RING_THICKNESS, RING_HEIGHT, segLen)
+		local lookTarget = Vector3.new(
+			centerPos.X + math.cos(midAngle + 0.05) * radius,
+			groundY,
+			centerPos.Z + math.sin(midAngle + 0.05) * radius
+		)
+		seg.CFrame = CFrame.lookAt(segPos, lookTarget)
+	end
+
+	if bubbleModeEnabled then
+		local diameter = math.max(0.2, radius * 2)
+		bubblePart.Color = color
+		bubblePart.Size = Vector3.new(diameter, diameter, diameter)
+		bubblePart.CFrame = CFrame.new(centerPos)
+	end
+end
+
+setRingVisible(visualRingEnabled)
+
+-- ============================================================================
+-- CHARACTER & HIGHLIGHT TRACKING
+-- ============================================================================
+local function bindCharacter(newChar)
+	character = newChar
+	humanoidRootPart = nil
+	if not newChar then return end
+	task.spawn(function()
+		local root = newChar:WaitForChild("HumanoidRootPart", 15)
+		if character == newChar and root and root:IsA("BasePart") then
+			humanoidRootPart = root
+		end
+	end)
+end
+
+if character then bindCharacter(character) end
+table.insert(connections, player.CharacterAdded:Connect(bindCharacter))
+
+local function isWhiteColor(c)
+	if typeof(c) ~= "Color3" then return false end
+	return c.R >= 0.85 and c.G >= 0.85 and c.B >= 0.85
+end
+
+local function hasShieldKeyword(obj)
+	local cur = obj
+	for _ = 1, 6 do
+		if not cur or cur == game then break end
+		local n = string.lower(cur.Name)
+		if string.find(n, "shield", 1, true)
+			or string.find(n, "block", 1, true)
+			or string.find(n, "parry", 1, true)
+			or string.find(n, "forcefield", 1, true)
+			or string.find(n, "icon", 1, true)
+		then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local cachedShieldIconActive = false
+local lastShieldIconCheck = 0
+
+local function isShieldIconActiveOnCharacter()
+	if not character or not character.Parent then
+		cachedShieldIconActive = false
+		return false
+	end
+	local now = os.clock()
+	if (now - lastShieldIconCheck) < 0.25 then
+		return cachedShieldIconActive
+	end
+	lastShieldIconCheck = now
+
+	local active = false
+	for _, desc in ipairs(character:GetDescendants()) do
+		if (desc:IsA("BillboardGui") or desc:IsA("SurfaceGui")) and desc.Enabled and hasShieldKeyword(desc) then
+			active = true
+			break
+		elseif (desc:IsA("ImageLabel") or desc:IsA("ImageButton")) and desc.Visible and desc.ImageTransparency < 0.95 and hasShieldKeyword(desc) then
+			active = true
+			break
+		elseif (desc:IsA("Decal") or desc:IsA("Texture")) and desc.Transparency < 0.95 and hasShieldKeyword(desc) then
+			active = true
+			break
+		end
+	end
+	cachedShieldIconActive = active
+	return active
+end
+
+local function isWhiteShieldHighlight(hl)
+	if not whiteShieldGuardEnabled or not hl or not hl:IsA("Highlight") or not hl.Enabled then
+		return false
+	end
+	local isWhite = isWhiteColor(hl.FillColor) or isWhiteColor(hl.OutlineColor)
+	if not isWhite then return false end
+	if hasShieldKeyword(hl) or hasShieldKeyword(hl.Parent) or hasShieldKeyword(hl.Adornee) or isShieldIconActiveOnCharacter() then
+		return true
+	end
+	return false
+end
+
+local function isObjectRelatedToMe(obj)
+	if not obj or not character or typeof(obj) ~= "Instance" then return false end
+	if obj == character or obj:IsDescendantOf(character) or character:IsDescendantOf(obj) then
+		return true
+	end
+	if humanoidRootPart and (obj == humanoidRootPart or obj:IsDescendantOf(humanoidRootPart)) then
+		return true
+	end
+	return false
+end
+
+local function extractHighlightColor(hl)
+	if hl.FillTransparency < 0.99 then return hl.FillColor end
+	if hl.OutlineTransparency < 0.99 then return hl.OutlineColor end
+	return hl.FillColor
+end
+
+local function isHighlightActiveOnMe(hl)
+	if not hl or not hl:IsA("Highlight") or not hl.Enabled or isWhiteShieldHighlight(hl) then
+		return false
+	end
+	if hl.FillTransparency >= 0.99 and hl.OutlineTransparency >= 0.99 then
+		return false
+	end
+	if isObjectRelatedToMe(hl.Parent) or (hl.Adornee and isObjectRelatedToMe(hl.Adornee)) then
+		return true
+	end
+	local lowerName = string.lower(hl.Name)
+	if character and (string.find(lowerName, string.lower(player.Name), 1, true) or string.find(lowerName, string.lower(player.DisplayName), 1, true)) then
+		return true
+	end
+	return false
+end
+
+local function recomputeHighlights()
+	local foundOnMe = false
+	local foundColor = nil
+	for hl in pairs(trackedHighlights) do
+		if hl and hl.Parent then
+			if isHighlightActiveOnMe(hl) then
+				foundOnMe = true
+				foundColor = extractHighlightColor(hl)
+				break
+			end
+		else
+			trackedHighlights[hl] = nil
+		end
+	end
+	isPlayerHighlighted = foundOnMe
+	activeHighlightColor = foundColor
+end
+
+local function registerHighlight(obj)
+	if obj and obj:IsA("Highlight") and not trackedHighlights[obj] then
+		trackedHighlights[obj] = true
+		table.insert(connections, obj:GetPropertyChangedSignal("Enabled"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("Adornee"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("Parent"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("FillColor"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("OutlineColor"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("FillTransparency"):Connect(recomputeHighlights))
+		table.insert(connections, obj:GetPropertyChangedSignal("OutlineTransparency"):Connect(recomputeHighlights))
+		obj.Destroying:Connect(function()
+			trackedHighlights[obj] = nil
+			recomputeHighlights()
+		end)
+		recomputeHighlights()
+	end
+end
+
+local function watchHighlightContainer(container)
+	if not container then return end
+	for _, desc in ipairs(container:GetDescendants()) do
+		if desc:IsA("Highlight") then
+			registerHighlight(desc)
+		end
+	end
+	table.insert(connections, container.DescendantAdded:Connect(function(desc)
+		if desc:IsA("Highlight") then
+			registerHighlight(desc)
+		end
+	end))
+end
+
+watchHighlightContainer(Workspace)
+watchHighlightContainer(playerGui)
+if character then watchHighlightContainer(character) end
+table.insert(connections, player.CharacterAdded:Connect(watchHighlightContainer))
+
+local function findBlockButton()
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+			local txt = string.upper(obj.Text)
+			if string.find(txt, "BLOCK") or txt == "F" or string.find(txt, "[F]") then
+				local btn = obj:IsA("GuiButton") and obj or obj:FindFirstAncestorWhichIsA("GuiButton")
+				if btn then return btn end
+			end
+		elseif obj:IsA("GuiButton") then
+			local n = string.lower(obj.Name)
+			if string.find(n, "block") or string.find(n, "parry") then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+blockButton = findBlockButton()
+local lastBlockScan = 0
+table.insert(connections, playerGui.DescendantAdded:Connect(function()
+	local now = os.clock()
+	if (not blockButton or not blockButton.Parent) and (now - lastBlockScan) >= 1.0 then
+		lastBlockScan = now
+		blockButton = findBlockButton()
+	end
+end))
+
+-- ============================================================================
+-- INPUT EMISSION
+-- ============================================================================
+local function singleClickTap()
+	totalKeystrokesSent += 1
+	if activeClickMethod == "Mouse Left Click" then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+			task.delay(0.01, function()
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+			end)
+		end)
+		return
+	end
+
+	local okVIM = pcall(function()
+		VirtualInputManager:SendKeyEvent(true, PARRY_KEY, false, game)
+		task.delay(0.01, function()
+			VirtualInputManager:SendKeyEvent(false, PARRY_KEY, false, game)
+		end)
+	end)
+	if not okVIM and typeof(keypress) == "function" and typeof(keyrelease) == "function" then
+		pcall(function()
+			keypress(PARRY_KEY_HEX)
+			task.delay(0.01, function()
+				keyrelease(PARRY_KEY_HEX)
+			end)
+		end)
+	end
+end
+
+local function singleBlockTap()
+	totalKeystrokesSent += 1
+	if not blockButton or not blockButton.Parent then
+		blockButton = findBlockButton()
+	end
+	if blockButton and blockButton:IsA("GuiButton") then
+		local fired = pcall(function()
+			if typeof(firesignal) == "function" then
+				firesignal(blockButton.MouseButton1Click)
+			else
+				blockButton:Activate()
+			end
+		end)
+		if fired then return end
+	end
+	singleClickTap()
+end
+
+-- ============================================================================
+-- GUI SETUP & THEMEABLE SYSTEM
+-- ============================================================================
+local existingGui = playerGui:FindFirstChild("BubsBBClientGUI")
+if existingGui then existingGui:Destroy() end
+
+local ScreenVelLabel = Instance.new("TextLabel")
+ScreenVelLabel.Name = "VelocityCheckScreenLabel"
+ScreenVelLabel.AnchorPoint = Vector2.new(1, 0)
+ScreenVelLabel.Size = UDim2.new(0, 240, 0, 26)
+ScreenVelLabel.Position = UDim2.new(1, -14, 0, 82)
+ScreenVelLabel.BackgroundTransparency = 1
+ScreenVelLabel.TextXAlignment = Enum.TextXAlignment.Right
+ScreenVelLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+ScreenVelLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+ScreenVelLabel.TextStrokeTransparency = 0.25
+ScreenVelLabel.Font = Enum.Font.GothamBold
+ScreenVelLabel.TextSize = 18
+ScreenVelLabel.Text = ""
+ScreenVelLabel.Visible = false
+ScreenVelLabel.ZIndex = 50
+ScreenVelLabel.Parent = playerGui
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BubsBBClientGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.DisplayOrder = 60
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = playerGui
+
+local themeListeners = {}
+local function registerThemeListener(fn)
+	table.insert(themeListeners, fn)
+	fn(activeTheme)
+end
+
+local NotifyBanner = Instance.new("Frame")
+NotifyBanner.Size = UDim2.new(0, 320, 0, 30)
+NotifyBanner.Position = UDim2.new(0.5, -160, 0.03, 0)
+NotifyBanner.BackgroundColor3 = activeTheme.BgCard
+NotifyBanner.BorderSizePixel = 0
+NotifyBanner.Visible = false
+NotifyBanner.ZIndex = 40
+NotifyBanner.Parent = ScreenGui
+Instance.new("UICorner", NotifyBanner).CornerRadius = UDim.new(0, 6)
+local notifyStroke = Instance.new("UIStroke", NotifyBanner)
+notifyStroke.Color = activeTheme.Accent
+notifyStroke.Thickness = 1
+
+local NotifyLabel = Instance.new("TextLabel")
+NotifyLabel.Size = UDim2.new(1, -16, 1, 0)
+NotifyLabel.Position = UDim2.new(0, 8, 0, 0)
+NotifyLabel.BackgroundTransparency = 1
+NotifyLabel.Text = ""
+NotifyLabel.TextColor3 = activeTheme.TextMain
+NotifyLabel.TextSize = 12
+NotifyLabel.Font = Enum.Font.GothamMedium
+NotifyLabel.ZIndex = 41
+NotifyLabel.Parent = NotifyBanner
+
+registerThemeListener(function(t)
+	NotifyBanner.BackgroundColor3 = t.BgCard
+	NotifyLabel.TextColor3 = t.TextMain
+end)
+
+local function showNotify(msg, accentColor)
+	notifyToken += 1
+	local tok = notifyToken
+	NotifyLabel.Text = msg
+	notifyStroke.Color = accentColor or activeTheme.Accent
+	NotifyBanner.Visible = true
+	task.delay(2.2, function()
+		if notifyToken == tok and NotifyBanner.Parent then
+			NotifyBanner.Visible = false
+		end
+	end)
+end
+
+local MainWindow = Instance.new("Frame")
+MainWindow.Name = "MainWindow"
+MainWindow.Size = UDim2.new(0, 860, 0, 560)
+MainWindow.Position = UDim2.new(0.5, -430, 0.5, -280)
+MainWindow.BackgroundColor3 = activeTheme.BgMain
+MainWindow.BorderSizePixel = 0
+MainWindow.Active = true
+MainWindow.ZIndex = 2
+MainWindow.Parent = ScreenGui
+Instance.new("UICorner", MainWindow).CornerRadius = UDim.new(0, 10)
+local winStroke = Instance.new("UIStroke", MainWindow)
+winStroke.Color = activeTheme.Border
+winStroke.Thickness = 1.2
+
+local SIDEBAR_W = 196
+local TOPBAR_H = 44
+local FOOTER_H = 28
+
+local Sidebar = Instance.new("Frame")
+Sidebar.Name = "Sidebar"
+Sidebar.Size = UDim2.new(0, SIDEBAR_W, 1, -FOOTER_H)
+Sidebar.Position = UDim2.new(0, 0, 0, 0)
+Sidebar.BackgroundColor3 = activeTheme.BgTop
+Sidebar.BorderSizePixel = 0
+Sidebar.Active = true
+Sidebar.ZIndex = 4
+Sidebar.Parent = MainWindow
+Instance.new("UICorner", Sidebar).CornerRadius = UDim.new(0, 10)
+
+local sidebarDivider = Instance.new("Frame")
+sidebarDivider.Size = UDim2.new(0, 1, 1, 0)
+sidebarDivider.Position = UDim2.new(1, -1, 0, 0)
+sidebarDivider.BackgroundColor3 = activeTheme.Border
+sidebarDivider.BorderSizePixel = 0
+sidebarDivider.ZIndex = 5
+sidebarDivider.Parent = Sidebar
+
+local BrandLabel = Instance.new("TextLabel")
+BrandLabel.Size = UDim2.new(1, -20, 0, TOPBAR_H)
+BrandLabel.Position = UDim2.new(0, 16, 0, 0)
+BrandLabel.BackgroundTransparency = 1
+BrandLabel.RichText = true
+BrandLabel.Text = activeTheme.BrandRich
+BrandLabel.TextColor3 = activeTheme.TextMain
+BrandLabel.TextSize = 18
+BrandLabel.Font = Enum.Font.GothamBlack
+BrandLabel.TextXAlignment = Enum.TextXAlignment.Left
+BrandLabel.ZIndex = 6
+BrandLabel.Parent = Sidebar
+
+local TopHeaderBar = Instance.new("Frame")
+TopHeaderBar.Name = "TopHeaderBar"
+TopHeaderBar.Size = UDim2.new(1, -SIDEBAR_W, 0, TOPBAR_H)
+TopHeaderBar.Position = UDim2.new(0, SIDEBAR_W, 0, 0)
+TopHeaderBar.BackgroundColor3 = activeTheme.BgTop
+TopHeaderBar.BorderSizePixel = 0
+TopHeaderBar.Active = true
+TopHeaderBar.ZIndex = 4
+TopHeaderBar.Parent = MainWindow
+
+local topDivider = Instance.new("Frame")
+topDivider.Size = UDim2.new(1, 0, 0, 1)
+topDivider.Position = UDim2.new(0, 0, 1, -1)
+topDivider.BackgroundColor3 = activeTheme.Border
+topDivider.BorderSizePixel = 0
+topDivider.ZIndex = 5
+topDivider.Parent = TopHeaderBar
+
+local HeaderTitleLabel = Instance.new("TextLabel")
+HeaderTitleLabel.Size = UDim2.new(0.45, 0, 1, 0)
+HeaderTitleLabel.Position = UDim2.new(0, 18, 0, 0)
+HeaderTitleLabel.BackgroundTransparency = 1
+HeaderTitleLabel.Text = "Combat"
+HeaderTitleLabel.TextColor3 = activeTheme.TextMain
+HeaderTitleLabel.TextSize = 14
+HeaderTitleLabel.Font = Enum.Font.GothamBold
+HeaderTitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitleLabel.ZIndex = 6
+HeaderTitleLabel.Parent = TopHeaderBar
+
+local StatusBadge = Instance.new("Frame")
+StatusBadge.Size = UDim2.new(0, 260, 0, 24)
+StatusBadge.Position = UDim2.new(1, -334, 0.5, -12)
+StatusBadge.BackgroundColor3 = activeTheme.BgRow
+StatusBadge.BorderSizePixel = 0
+StatusBadge.ZIndex = 6
+StatusBadge.Parent = TopHeaderBar
+Instance.new("UICorner", StatusBadge).CornerRadius = UDim.new(1, 0)
+local statusBadgeStroke = Instance.new("UIStroke", StatusBadge)
+statusBadgeStroke.Color = activeTheme.Accent
+statusBadgeStroke.Thickness = 1
+
+local LiveStatusLabel = Instance.new("TextLabel")
+LiveStatusLabel.Size = UDim2.new(1, -12, 1, 0)
+LiveStatusLabel.Position = UDim2.new(0, 6, 0, 0)
+LiveStatusLabel.BackgroundTransparency = 1
+LiveStatusLabel.Text = "Target: NO | Spd: 0 | 60ms • 120 FPS"
+LiveStatusLabel.TextColor3 = activeTheme.Accent
+LiveStatusLabel.TextSize = 11
+LiveStatusLabel.Font = Enum.Font.GothamBold
+LiveStatusLabel.TextXAlignment = Enum.TextXAlignment.Center
+LiveStatusLabel.ZIndex = 7
+LiveStatusLabel.Parent = StatusBadge
+
+local WinMinBtn = Instance.new("TextButton")
+WinMinBtn.Size = UDim2.new(0, 26, 0, 26)
+WinMinBtn.Position = UDim2.new(1, -64, 0.5, -13)
+WinMinBtn.BackgroundColor3 = activeTheme.BgControl
+WinMinBtn.Text = "-"
+WinMinBtn.TextColor3 = activeTheme.TextMain
+WinMinBtn.TextSize = 14
+WinMinBtn.Font = Enum.Font.GothamBold
+WinMinBtn.ZIndex = 7
+WinMinBtn.Parent = TopHeaderBar
+Instance.new("UICorner", WinMinBtn).CornerRadius = UDim.new(0, 5)
+
+local WinCloseBtn = Instance.new("TextButton")
+WinCloseBtn.Size = UDim2.new(0, 26, 0, 26)
+WinCloseBtn.Position = UDim2.new(1, -34, 0.5, -13)
+WinCloseBtn.BackgroundColor3 = activeTheme.Danger
+WinCloseBtn.Text = "X"
+WinCloseBtn.TextColor3 = activeTheme.TextMain
+WinCloseBtn.TextSize = 12
+WinCloseBtn.Font = Enum.Font.GothamBold
+WinCloseBtn.ZIndex = 7
+WinCloseBtn.Parent = TopHeaderBar
+Instance.new("UICorner", WinCloseBtn).CornerRadius = UDim.new(0, 5)
+
+local FooterBar = Instance.new("Frame")
+FooterBar.Name = "FooterBar"
+FooterBar.Size = UDim2.new(1, 0, 0, FOOTER_H)
+FooterBar.Position = UDim2.new(0, 0, 1, -FOOTER_H)
+FooterBar.BackgroundColor3 = activeTheme.BgTop
+FooterBar.BorderSizePixel = 0
+FooterBar.ZIndex = 5
+FooterBar.Parent = MainWindow
+
+local footerDivider = Instance.new("Frame")
+footerDivider.Size = UDim2.new(1, 0, 0, 1)
+footerDivider.Position = UDim2.new(0, 0, 0, 0)
+footerDivider.BackgroundColor3 = activeTheme.Border
+footerDivider.BorderSizePixel = 0
+footerDivider.ZIndex = 6
+footerDivider.Parent = FooterBar
+
+local FooterEngineDot = Instance.new("Frame")
+FooterEngineDot.Size = UDim2.new(0, 7, 0, 7)
+FooterEngineDot.Position = UDim2.new(0, 14, 0.5, -3)
+FooterEngineDot.BackgroundColor3 = activeTheme.AccentGreen
+FooterEngineDot.BorderSizePixel = 0
+FooterEngineDot.ZIndex = 7
+FooterEngineDot.Parent = FooterBar
+Instance.new("UICorner", FooterEngineDot).CornerRadius = UDim.new(1, 0)
+
+local FooterLabel = Instance.new("TextLabel")
+FooterLabel.Size = UDim2.new(1, -36, 1, 0)
+FooterLabel.Position = UDim2.new(0, 26, 0, 0)
+FooterLabel.BackgroundTransparency = 1
+FooterLabel.Text = "Engine running  •  BUBS PARRY [v4.2]  •  Ctrl to Toggle GUI"
+FooterLabel.TextColor3 = activeTheme.TextMuted
+FooterLabel.TextSize = 11
+FooterLabel.Font = Enum.Font.GothamMedium
+FooterLabel.TextXAlignment = Enum.TextXAlignment.Left
+FooterLabel.ZIndex = 6
+FooterLabel.Parent = FooterBar
+
+registerThemeListener(function(t)
+	MainWindow.BackgroundColor3 = t.BgMain
+	winStroke.Color = t.Border
+	Sidebar.BackgroundColor3 = t.BgTop
+	sidebarDivider.BackgroundColor3 = t.Border
+	BrandLabel.Text = t.BrandRich
+	TopHeaderBar.BackgroundColor3 = t.BgTop
+	topDivider.BackgroundColor3 = t.Border
+	HeaderTitleLabel.TextColor3 = t.TextMain
+	StatusBadge.BackgroundColor3 = t.BgRow
+	statusBadgeStroke.Color = t.Accent
+	LiveStatusLabel.TextColor3 = t.Accent
+	WinMinBtn.BackgroundColor3 = t.BgControl
+	WinMinBtn.TextColor3 = t.TextMain
+	WinCloseBtn.BackgroundColor3 = t.Danger
+	FooterBar.BackgroundColor3 = t.BgTop
+	footerDivider.BackgroundColor3 = t.Border
+	FooterEngineDot.BackgroundColor3 = t.AccentGreen
+	FooterLabel.TextColor3 = t.TextMuted
+end)
+
+-- Window Dragging
+local dragging, dragInput, dragStart, startPos
+local function beginDrag(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = MainWindow.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end
+TopHeaderBar.InputBegan:Connect(beginDrag)
+Sidebar.InputBegan:Connect(beginDrag)
+TopHeaderBar.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if input == dragInput and dragging then
+		local d = input.Position - dragStart
+		MainWindow.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end))
+
+-- ============================================================================
+-- NAVIGATION SIDEBAR & CONTENT AREA (Combat Tab + Configs + Settings)
+-- ============================================================================
+local NAV_GROUPS = {
+	{
+		group = "Parry",
+		items = {
+			{ id = "Combat", label = "Combat", icon = "⚔" },
+			{ id = "BallTracking", label = "Ball Tracking", icon = "◎" },
+		},
+	},
+	{
+		group = "Visuals",
+		items = {
+			{ id = "RingBubble", label = "Ring & Bubble", icon = "◈" },
+			{ id = "VelocityHUD", label = "Velocity HUD", icon = "⚡" },
+		},
+	},
+	{
+		group = "Profiles & Theme",
+		items = {
+			{ id = "Configs", label = "Configs", icon = "💾" },
+			{ id = "Settings", label = "Settings", icon = "🎨" },
+		},
+	},
+	{
+		group = "Miscellaneous",
+		items = {
+			{ id = "GuardFilter", label = "Shield Guard", icon = "❖" },
+			{ id = "Remotes", label = "Remotes", icon = "⚙" },
+			{ id = "System", label = "System", icon = "📁" },
+		},
+	},
+}
+
+local navButtons = {}
+local navDots = {}
+local navGroupLabels = {}
+local pages = {}
+local activePageId = "Combat"
+
+local ContentArea = Instance.new("Frame")
+ContentArea.Name = "ContentArea"
+ContentArea.Size = UDim2.new(1, -SIDEBAR_W, 1, -(TOPBAR_H + FOOTER_H))
+ContentArea.Position = UDim2.new(0, SIDEBAR_W, 0, TOPBAR_H)
+ContentArea.BackgroundTransparency = 1
+ContentArea.ZIndex = 3
+ContentArea.Parent = MainWindow
+
+-- Purple & Green Dashboard Top Banner Strip
+local PgDashStrip = Instance.new("Frame")
+PgDashStrip.Name = "PurpleGreenDashStrip"
+PgDashStrip.Size = UDim2.new(1, -32, 0, 56)
+PgDashStrip.Position = UDim2.new(0, 16, 0, 10)
+PgDashStrip.BackgroundColor3 = THEMES.PurpleGreen.BgCard
+PgDashStrip.BorderSizePixel = 0
+PgDashStrip.Visible = (currentThemeKey == "PurpleGreen")
+PgDashStrip.ZIndex = 5
+PgDashStrip.Parent = ContentArea
+Instance.new("UICorner", PgDashStrip).CornerRadius = UDim.new(0, 8)
+local pgDashStroke = Instance.new("UIStroke", PgDashStrip)
+pgDashStroke.Color = THEMES.PurpleGreen.Border
+pgDashStroke.Thickness = 1
+
+local pgDashGrad = Instance.new("UIGradient", PgDashStrip)
+pgDashGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(36, 22, 62)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(24, 20, 44)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 48, 42)),
+})
+
+local DashStatTitle = Instance.new("TextLabel")
+DashStatTitle.Size = UDim2.new(0, 160, 0, 16)
+DashStatTitle.Position = UDim2.new(0, 14, 0, 6)
+DashStatTitle.BackgroundTransparency = 1
+DashStatTitle.Text = "LIVE TELEMETRY"
+DashStatTitle.TextColor3 = THEMES.PurpleGreen.TextMuted
+DashStatTitle.TextSize = 10
+DashStatTitle.Font = Enum.Font.GothamBold
+DashStatTitle.TextXAlignment = Enum.TextXAlignment.Left
+DashStatTitle.ZIndex = 6
+DashStatTitle.Parent = PgDashStrip
+
+local DashActLbl = Instance.new("TextLabel")
+DashActLbl.Size = UDim2.new(0, 165, 0, 26)
+DashActLbl.Position = UDim2.new(0, 14, 0, 24)
+DashActLbl.BackgroundTransparency = 1
+DashActLbl.RichText = true
+DashActLbl.Text = '<font color="#2EE084"><b>0</b></font> <font size="10" color="#A298C2">PARRIES</font>'
+DashActLbl.TextColor3 = THEMES.PurpleGreen.TextMain
+DashActLbl.TextSize = 18
+DashActLbl.Font = Enum.Font.GothamBlack
+DashActLbl.TextXAlignment = Enum.TextXAlignment.Left
+DashActLbl.ZIndex = 6
+DashActLbl.Parent = PgDashStrip
+
+local DashKeysLbl = Instance.new("TextLabel")
+DashKeysLbl.Size = UDim2.new(0, 165, 0, 26)
+DashKeysLbl.Position = UDim2.new(0, 175, 0, 24)
+DashKeysLbl.BackgroundTransparency = 1
+DashKeysLbl.RichText = true
+DashKeysLbl.Text = '<font color="#9C56FF"><b>0</b></font> <font size="10" color="#A298C2">INPUTS</font>'
+DashKeysLbl.TextColor3 = THEMES.PurpleGreen.TextMain
+DashKeysLbl.TextSize = 18
+DashKeysLbl.Font = Enum.Font.GothamBlack
+DashKeysLbl.TextXAlignment = Enum.TextXAlignment.Left
+DashKeysLbl.ZIndex = 6
+DashKeysLbl.Parent = PgDashStrip
+
+local DashModePill = Instance.new("TextLabel")
+DashModePill.Size = UDim2.new(0, 230, 0, 28)
+DashModePill.Position = UDim2.new(1, -244, 0.5, -14)
+DashModePill.BackgroundColor3 = Color3.fromRGB(22, 46, 40)
+DashModePill.Text = "ACTIVE ENGINE: SLIDER + IMP"
+DashModePill.TextColor3 = THEMES.PurpleGreen.Accent
+DashModePill.TextSize = 11
+DashModePill.Font = Enum.Font.GothamBold
+DashModePill.ZIndex = 6
+DashModePill.Parent = PgDashStrip
+Instance.new("UICorner", DashModePill).CornerRadius = UDim.new(0, 6)
+local dashModeStroke = Instance.new("UIStroke", DashModePill)
+dashModeStroke.Color = THEMES.PurpleGreen.Accent
+dashModeStroke.Thickness = 1
+
+local PageHolder = Instance.new("Frame")
+PageHolder.Name = "PageHolder"
+PageHolder.Size = UDim2.new(1, 0, 1, 0)
+PageHolder.Position = UDim2.new(0, 0, 0, 0)
+PageHolder.BackgroundTransparency = 1
+PageHolder.ZIndex = 4
+PageHolder.Parent = ContentArea
+
+local SidebarScroll = Instance.new("ScrollingFrame")
+SidebarScroll.Size = UDim2.new(1, 0, 1, -TOPBAR_H)
+SidebarScroll.Position = UDim2.new(0, 0, 0, TOPBAR_H)
+SidebarScroll.BackgroundTransparency = 1
+SidebarScroll.BorderSizePixel = 0
+SidebarScroll.ScrollBarThickness = 2
+SidebarScroll.CanvasSize = UDim2.new(0, 0, 0, 480)
+SidebarScroll.ZIndex = 5
+SidebarScroll.Parent = Sidebar
+
+local yNav = 6
+for _, grp in ipairs(NAV_GROUPS) do
+	local grpLbl = Instance.new("TextLabel")
+	grpLbl.Size = UDim2.new(1, -24, 0, 18)
+	grpLbl.Position = UDim2.new(0, 14, 0, yNav)
+	grpLbl.BackgroundTransparency = 1
+	grpLbl.Text = grp.group
+	grpLbl.TextColor3 = activeTheme.TextDim
+	grpLbl.TextSize = 10
+	grpLbl.Font = Enum.Font.GothamBold
+	grpLbl.TextXAlignment = Enum.TextXAlignment.Left
+	grpLbl.ZIndex = 6
+	grpLbl.Parent = SidebarScroll
+	table.insert(navGroupLabels, grpLbl)
+	yNav += 20
+
+	for _, item in ipairs(grp.items) do
+		local rowBtn = Instance.new("TextButton")
+		rowBtn.Name = "Nav_" .. item.id
+		rowBtn.Size = UDim2.new(1, -16, 0, 30)
+		rowBtn.Position = UDim2.new(0, 8, 0, yNav)
+		rowBtn.BackgroundColor3 = activeTheme.BgTop
+		rowBtn.BorderSizePixel = 0
+		rowBtn.Text = ""
+		rowBtn.ZIndex = 6
+		rowBtn.Parent = SidebarScroll
+		Instance.new("UICorner", rowBtn).CornerRadius = UDim.new(0, 6)
+
+		local activeDot = Instance.new("Frame")
+		activeDot.Size = UDim2.new(0, 4, 0, 14)
+		activeDot.Position = UDim2.new(0, 0, 0.5, -7)
+		activeDot.BackgroundColor3 = activeTheme.Accent
+		activeDot.BorderSizePixel = 0
+		activeDot.Visible = false
+		activeDot.ZIndex = 8
+		activeDot.Parent = rowBtn
+		Instance.new("UICorner", activeDot).CornerRadius = UDim.new(1, 0)
+
+		local iconLbl = Instance.new("TextLabel")
+		iconLbl.Size = UDim2.new(0, 22, 1, 0)
+		iconLbl.Position = UDim2.new(0, 10, 0, 0)
+		iconLbl.BackgroundTransparency = 1
+		iconLbl.Text = item.icon
+		iconLbl.TextColor3 = activeTheme.TextMuted
+		iconLbl.TextSize = 13
+		iconLbl.Font = Enum.Font.GothamBold
+		iconLbl.ZIndex = 7
+		iconLbl.Parent = rowBtn
+
+		local txtLbl = Instance.new("TextLabel")
+		txtLbl.Size = UDim2.new(1, -38, 1, 0)
+		txtLbl.Position = UDim2.new(0, 34, 0, 0)
+		txtLbl.BackgroundTransparency = 1
+		txtLbl.Text = item.label
+		txtLbl.TextColor3 = activeTheme.TextMuted
+		txtLbl.TextSize = 12
+		txtLbl.Font = Enum.Font.GothamMedium
+		txtLbl.TextXAlignment = Enum.TextXAlignment.Left
+		txtLbl.ZIndex = 7
+		txtLbl.Parent = rowBtn
+
+		navButtons[item.id] = { btn = rowBtn, icon = iconLbl, txt = txtLbl, label = item.label }
+		navDots[item.id] = activeDot
+
+		local pg = Instance.new("Frame")
+		pg.Name = "Page_" .. item.id
+		pg.Size = UDim2.new(1, 0, 1, 0)
+		pg.BackgroundTransparency = 1
+		pg.Visible = false
+		pg.ZIndex = 4
+		pg.Parent = PageHolder
+		pages[item.id] = pg
+
+		rowBtn.MouseButton1Click:Connect(function()
+			activePageId = item.id
+			for id, entry in pairs(navButtons) do
+				local active = (id == item.id)
+				entry.btn.BackgroundColor3 = active and activeTheme.BgRow or activeTheme.BgTop
+				entry.txt.TextColor3 = active and activeTheme.TextMain or activeTheme.TextMuted
+				entry.icon.TextColor3 = active and activeTheme.Accent or activeTheme.TextMuted
+				navDots[id].BackgroundColor3 = activeTheme.Accent
+				navDots[id].Visible = active
+				pages[id].Visible = active
+			end
+			HeaderTitleLabel.Text = item.label
+		end)
+
+		yNav += 32
+	end
+	yNav += 4
+end
+SidebarScroll.CanvasSize = UDim2.new(0, 0, 0, yNav + 8)
+
+local function syncSidebarTheme(t)
+	for _, lbl in ipairs(navGroupLabels) do
+		lbl.TextColor3 = t.TextDim
+	end
+	for id, entry in pairs(navButtons) do
+		local active = (id == activePageId)
+		entry.btn.BackgroundColor3 = active and t.BgRow or t.BgTop
+		entry.txt.TextColor3 = active and t.TextMain or t.TextMuted
+		entry.icon.TextColor3 = active and t.Accent or t.TextMuted
+		navDots[id].BackgroundColor3 = t.Accent
+		navDots[id].Visible = active
+	end
+end
+registerThemeListener(syncSidebarTheme)
+
+do
+	local defaultId = "Combat"
+	pages[defaultId].Visible = true
+	HeaderTitleLabel.Text = navButtons[defaultId].label
+	syncSidebarTheme(activeTheme)
+end
+
+-- ============================================================================
+-- THEME-AWARE UI COMPONENT BUILDERS
+-- ============================================================================
+local function makeThemedCard(parent, titleText, iconText, posX, posY, width, height, initialMaster, onMasterToggle)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(0, width, 0, height)
+	card.Position = UDim2.new(0, posX, 0, posY)
+	card.BackgroundColor3 = activeTheme.BgCard
+	card.BorderSizePixel = 0
+	card.ZIndex = 5
+	card.Parent = parent
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", card)
+	stroke.Color = activeTheme.Border
+	stroke.Thickness = 1
+
+	local cardGrad = Instance.new("UIGradient", card)
+	cardGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 24, 58)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 36, 40)),
+	})
+	cardGrad.Rotation = 35
+	cardGrad.Enabled = (currentThemeKey == "PurpleGreen")
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 36)
+	header.BackgroundTransparency = 1
+	header.ZIndex = 6
+	header.Parent = card
+
+	local hLine = Instance.new("Frame")
+	hLine.Size = UDim2.new(1, -24, 0, 1)
+	hLine.Position = UDim2.new(0, 12, 1, 0)
+	hLine.BackgroundColor3 = activeTheme.Border
+	hLine.BorderSizePixel = 0
+	hLine.ZIndex = 6
+	hLine.Parent = header
+
+	local iconBox = Instance.new("Frame")
+	iconBox.Size = UDim2.new(0, 22, 0, 22)
+	iconBox.Position = UDim2.new(0, 12, 0.5, -11)
+	iconBox.BackgroundColor3 = activeTheme.BgRow
+	iconBox.BorderSizePixel = 0
+	iconBox.ZIndex = 6
+	iconBox.Parent = header
+	Instance.new("UICorner", iconBox).CornerRadius = UDim.new(0, 6)
+
+	local ic = Instance.new("TextLabel")
+	ic.Size = UDim2.new(1, 0, 1, 0)
+	ic.BackgroundTransparency = 1
+	ic.Text = iconText or "⚔"
+	ic.TextColor3 = activeTheme.Accent
+	ic.TextSize = 13
+	ic.Font = Enum.Font.GothamBold
+	ic.ZIndex = 7
+	ic.Parent = iconBox
+
+	local ttl = Instance.new("TextLabel")
+	ttl.Size = UDim2.new(1, -104, 1, 0)
+	ttl.Position = UDim2.new(0, 40, 0, 0)
+	ttl.BackgroundTransparency = 1
+	ttl.Text = titleText
+	ttl.TextColor3 = activeTheme.TextMain
+	ttl.TextSize = 13
+	ttl.Font = Enum.Font.GothamBold
+	ttl.TextXAlignment = Enum.TextXAlignment.Left
+	ttl.ZIndex = 7
+	ttl.Parent = header
+
+	local setMaster = nil
+	local state = (initialMaster == true)
+	local pill, knob = nil, nil
+
+	if onMasterToggle ~= nil then
+		pill = Instance.new("TextButton")
+		pill.Size = UDim2.new(0, 38, 0, 18)
+		pill.Position = UDim2.new(1, -50, 0.5, -9)
+		pill.BackgroundColor3 = state and activeTheme.Accent or activeTheme.BgControl
+		pill.Text = ""
+		pill.ZIndex = 7
+		pill.Parent = header
+		Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+		knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 12, 0, 12)
+		knob.Position = state and UDim2.new(1, -15, 0.5, -6) or UDim2.new(0, 3, 0.5, -6)
+		knob.BackgroundColor3 = activeTheme.TextMain
+		knob.BorderSizePixel = 0
+		knob.ZIndex = 8
+		knob.Parent = pill
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		setMaster = function(v)
+			state = (v == true)
+			pill.BackgroundColor3 = state and activeTheme.Accent or activeTheme.BgControl
+			knob.Position = state and UDim2.new(1, -15, 0.5, -6) or UDim2.new(0, 3, 0.5, -6)
+			if currentThemeKey == "PurpleGreen" then
+				stroke.Color = state and activeTheme.Accent or activeTheme.Border
+			else
+				stroke.Color = activeTheme.Border
+			end
+		end
+
+		pill.MouseButton1Click:Connect(function()
+			local nextV = not state
+			setMaster(nextV)
+			onMasterToggle(nextV)
+		end)
+	end
+
+	registerThemeListener(function(t)
+		card.BackgroundColor3 = t.BgCard
+		cardGrad.Enabled = (currentThemeKey == "PurpleGreen")
+		hLine.BackgroundColor3 = t.Border
+		iconBox.BackgroundColor3 = t.BgRow
+		ic.TextColor3 = t.Accent
+		ttl.TextColor3 = t.TextMain
+		if pill and knob then
+			pill.BackgroundColor3 = state and t.Accent or t.BgControl
+			knob.BackgroundColor3 = t.TextMain
+			stroke.Color = (currentThemeKey == "PurpleGreen" and state) and t.Accent or t.Border
+		else
+			stroke.Color = t.Border
+		end
+	end)
+
+	return card, setMaster
+end
+
+local function makeThemedCheckbox(parent, labelText, posY, initialState, onToggle)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -24, 0, 24)
+	row.Position = UDim2.new(0, 12, 0, posY)
+	row.BackgroundTransparency = 1
+	row.ZIndex = 6
+	row.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -30, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = activeTheme.TextMain
+	lbl.TextSize = 12
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 7
+	lbl.Parent = row
+
+	local box = Instance.new("TextButton")
+	box.Size = UDim2.new(0, 16, 0, 16)
+	box.Position = UDim2.new(1, -16, 0.5, -8)
+	box.BackgroundColor3 = initialState and activeTheme.Accent or activeTheme.BgControl
+	box.Text = initialState and "✓" or ""
+	box.TextColor3 = activeTheme.TextMain
+	box.TextSize = 11
+	box.Font = Enum.Font.GothamBold
+	box.ZIndex = 7
+	box.Parent = row
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+
+	local state = (initialState == true)
+	local function setVisual(v)
+		state = (v == true)
+		box.BackgroundColor3 = state and activeTheme.Accent or activeTheme.BgControl
+		box.Text = state and "✓" or ""
+	end
+
+	registerThemeListener(function(t)
+		lbl.TextColor3 = t.TextMain
+		box.BackgroundColor3 = state and t.Accent or t.BgControl
+		box.TextColor3 = (currentThemeKey == "PurpleGreen" and state) and Color3.fromRGB(14, 18, 22) or t.TextMain
+	end)
+
+	box.MouseButton1Click:Connect(function()
+		local nextV = not state
+		setVisual(nextV)
+		if onToggle then onToggle(nextV) end
+	end)
+
+	return setVisual
+end
+
+local function makeThemedCycleRow(parent, labelText, posY, initialVal, onClick)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -24, 0, 25)
+	row.Position = UDim2.new(0, 12, 0, posY)
+	row.BackgroundTransparency = 1
+	row.ZIndex = 6
+	row.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.46, 0, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = activeTheme.TextMuted
+	lbl.TextSize = 12
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 7
+	lbl.Parent = row
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.54, 0, 0, 23)
+	btn.Position = UDim2.new(0.46, 0, 0.5, -11)
+	btn.BackgroundColor3 = activeTheme.BgControl
+	btn.Text = tostring(initialVal)
+	btn.TextColor3 = activeTheme.TextMain
+	btn.TextSize = 11
+	btn.Font = Enum.Font.GothamBold
+	btn.ZIndex = 7
+	btn.Parent = row
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+	local btnStroke = Instance.new("UIStroke", btn)
+	btnStroke.Color = activeTheme.Border
+	btnStroke.Thickness = 1
+
+	registerThemeListener(function(t)
+		lbl.TextColor3 = t.TextMuted
+		btn.BackgroundColor3 = t.BgControl
+		btn.TextColor3 = t.TextMain
+		btnStroke.Color = t.Border
+	end)
+
+	btn.MouseButton1Click:Connect(function()
+		if onClick then onClick() end
+	end)
+
+	return function(v)
+		btn.Text = tostring(v)
+	end
+end
+
+local function makeThemedSlider(parent, labelText, posY, minVal, maxVal, initialVal, fmt, onChanged)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -24, 0, 25)
+	row.Position = UDim2.new(0, 12, 0, posY)
+	row.BackgroundTransparency = 1
+	row.ZIndex = 6
+	row.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.38, 0, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = activeTheme.TextMuted
+	lbl.TextSize = 12
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 7
+	lbl.Parent = row
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(0.44, 0, 0, 6)
+	track.Position = UDim2.new(0.39, 2, 0.5, -3)
+	track.BackgroundColor3 = activeTheme.BgControl
+	track.BorderSizePixel = 0
+	track.ZIndex = 7
+	track.Parent = row
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local pct0 = math.clamp((initialVal - minVal) / (maxVal - minVal), 0, 1)
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(pct0, 0, 1, 0)
+	fill.BackgroundColor3 = activeTheme.Accent
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 8
+	fill.Parent = track
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+	local valLbl = Instance.new("TextLabel")
+	valLbl.Size = UDim2.new(0.16, 0, 1, 0)
+	valLbl.Position = UDim2.new(0.84, 0, 0, 0)
+	valLbl.BackgroundTransparency = 1
+	valLbl.Text = string.format(fmt, initialVal)
+	valLbl.TextColor3 = activeTheme.TextMain
+	valLbl.TextSize = 11
+	valLbl.Font = Enum.Font.GothamBold
+	valLbl.TextXAlignment = Enum.TextXAlignment.Right
+	valLbl.ZIndex = 7
+	valLbl.Parent = row
+
+	registerThemeListener(function(t)
+		lbl.TextColor3 = t.TextMuted
+		track.BackgroundColor3 = t.BgControl
+		fill.BackgroundColor3 = t.Accent
+		valLbl.TextColor3 = t.TextMain
+	end)
+
+	local lastRounded = nil
+	local sliding = false
+	local function setVal(raw, fromExternal)
+		local clamped = math.clamp(raw, minVal, maxVal)
+		local pct = (clamped - minVal) / (maxVal - minVal)
+		fill.Size = UDim2.new(pct, 0, 1, 0)
+		local rounded = math.floor(clamped * 100 + 0.5) / 100
+		if rounded ~= lastRounded then
+			lastRounded = rounded
+			valLbl.Text = string.format(fmt, clamped)
+		end
+		if not fromExternal and onChanged then
+			onChanged(clamped)
+		end
+	end
+
+	local function applyPointer(inputPos)
+		local absX = track.AbsolutePosition.X
+		local absW = track.AbsoluteSize.X
+		if absW <= 0 then return end
+		local pct = math.clamp((inputPos.X - absX) / absW, 0, 1)
+		setVal(minVal + pct * (maxVal - minVal), false)
+	end
+
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			applyPointer(input.Position)
+		end
+	end)
+	table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = false
+		end
+	end))
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			applyPointer(input.Position)
+		end
+	end))
+
+	return function(v)
+		if not sliding then
+			setVal(v, true)
+		end
+	end, function()
+		return sliding
+	end
+end
+
+local function styleThemedButton(btn, isAccent)
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+	local st = Instance.new("UIStroke", btn)
+	st.Thickness = 1
+	registerThemeListener(function(t)
+		if isAccent == "danger" then
+			btn.BackgroundColor3 = t.Danger
+			btn.TextColor3 = t.TextMain
+			st.Color = t.Danger
+		elseif isAccent == true then
+			btn.BackgroundColor3 = t.Accent
+			btn.TextColor3 = (currentThemeKey == "PurpleGreen") and Color3.fromRGB(14, 18, 22) or t.TextMain
+			st.Color = t.Accent
+		else
+			btn.BackgroundColor3 = t.BgControl
+			btn.TextColor3 = t.TextMain
+			st.Color = t.Border
+		end
+	end)
+end
+
+-- ============================================================================
+-- PAGE 1: COMBAT (Slider Auto Parry + AP Ping+FPS Optimizer + IMP + Trigger Bot)
+-- ============================================================================
+local pCombat = pages["Combat"]
+
+-- Left Top Card: Slider Auto Parry (Auto-Calibrating)
+local apCard, setAutoParryMasterUI = makeThemedCard(pCombat, "Auto Parry (Slider)", "⚔", 16, 12, 300, 270, autoParryEnabled, function(v)
+	autoParryEnabled = v
+	refreshCombatUI()
+	showNotify("Slider Auto Parry: " .. (v and "ON" or "OFF"), v and activeTheme.AccentGreen or activeTheme.TextMuted)
+end)
+
+local setAntiCurveUI = makeThemedCheckbox(apCard, "Anti-Curve Check", 44, antiCurveEnabled, function(v)
+	antiCurveEnabled = v
+	refreshCombatUI()
+	showNotify("Anti-Curve: " .. (v and "ON" or "OFF"), activeTheme.Accent)
+end)
+
+local setClickMethodUI = makeThemedCycleRow(apCard, "Input Key/Click", 74, activeClickMethod, function()
+	clickMethodIndex = (clickMethodIndex % #CLICK_METHODS) + 1
+	activeClickMethod = CLICK_METHODS[clickMethodIndex]
+	refreshCombatUI()
+	showNotify("Input: " .. activeClickMethod, activeTheme.Accent)
+end)
+
+local setParryMethodUI = makeThemedCycleRow(apCard, "Parry Engine", 104, activeParryMethod, function()
+	methodIndex = (methodIndex % #PARRY_METHODS) + 1
+	activeParryMethod = PARRY_METHODS[methodIndex]
+	refreshCombatUI()
+	showNotify("Engine: " .. activeParryMethod, activeTheme.Accent)
+end)
+
+local setDistSliderUI, isDistSliding = makeThemedSlider(apCard, "Parry Dist", 136, MIN_DIST, MAX_DIST, distanceThreshold, "%.1f", function(val)
+	distanceThreshold = math.floor(val * 10 + 0.5) / 10
+	setDistSliderUI(distanceThreshold)
+end)
+
+local setCooldownSliderUI = makeThemedSlider(apCard, "Cooldown", 164, MIN_COOLDOWN, MAX_COOLDOWN, parryCooldown, "%.2fs", function(val)
+	parryCooldown = math.floor(val * 100 + 0.5) / 100
+	setCooldownSliderUI(parryCooldown)
+end)
+
+local setSpeedDivSliderUI = makeThemedSlider(apCard, "Speed Sens", 192, 0.5, 2.0, speedDivisorMultiplier, "%.2fx", function(val)
+	speedDivisorMultiplier = math.floor(val * 100 + 0.5) / 100
+	setSpeedDivSliderUI(speedDivisorMultiplier)
+end)
+
+local ResetTimingBtn = Instance.new("TextButton")
+ResetTimingBtn.Size = UDim2.new(1, -24, 0, 26)
+ResetTimingBtn.Position = UDim2.new(0, 12, 0, 230)
+ResetTimingBtn.Text = "Reset Timing Defaults"
+ResetTimingBtn.TextSize = 11
+ResetTimingBtn.Font = Enum.Font.GothamBold
+ResetTimingBtn.ZIndex = 7
+ResetTimingBtn.Parent = apCard
+styleThemedButton(ResetTimingBtn, false)
+ResetTimingBtn.MouseButton1Click:Connect(function()
+	distanceThreshold = 18.0
+	parryCooldown = 0.09
+	impCooldown = 0.05
+	speedDivisorMultiplier = 1.0
+	refreshCombatUI()
+	showNotify("Reset Timing Defaults", activeTheme.Accent)
+end)
+
+-- Left Bottom Card: AP Ping + FPS Optimizer (Applies to BOTH Slider AP & IMP)
+local optCard, setOptimizerMasterUI = makeThemedCard(pCombat, "AP Ping+FPS Optimizer", "🚀", 16, 292, 300, 126, apPingFpsOptimizerEnabled, function(v)
+	apPingFpsOptimizerEnabled = v
+	refreshCombatUI()
+	showNotify("AP Ping+FPS Optimizer: " .. (v and "ON" or "OFF"), v and activeTheme.AccentGreen or activeTheme.TextMuted)
+end)
+
+local optDesc = Instance.new("TextLabel")
+optDesc.Size = UDim2.new(1, -24, 0, 44)
+optDesc.Position = UDim2.new(0, 12, 0, 42)
+optDesc.BackgroundTransparency = 1
+optDesc.Text = "Adapts BOTH Auto Parries to live ping & FPS: clicks earlier on 100+ ping / low FPS, and reacts crisp & normal at <=65ms & 85+ FPS."
+optDesc.TextColor3 = activeTheme.TextMuted
+optDesc.TextSize = 11
+optDesc.TextWrapped = true
+optDesc.Font = Enum.Font.Gotham
+optDesc.TextXAlignment = Enum.TextXAlignment.Left
+optDesc.ZIndex = 6
+optDesc.Parent = optCard
+registerThemeListener(function(t) optDesc.TextColor3 = t.TextMuted end)
+
+local OptimizerLiveLbl = Instance.new("TextLabel")
+OptimizerLiveLbl.Size = UDim2.new(1, -24, 0, 22)
+OptimizerLiveLbl.Position = UDim2.new(0, 12, 0, 92)
+OptimizerLiveLbl.BackgroundTransparency = 1
+OptimizerLiveLbl.Text = "State: Optimal (60ms | 120 FPS | +0ms)"
+OptimizerLiveLbl.TextColor3 = activeTheme.Accent
+OptimizerLiveLbl.TextSize = 11
+OptimizerLiveLbl.Font = Enum.Font.GothamBold
+OptimizerLiveLbl.TextXAlignment = Enum.TextXAlignment.Left
+OptimizerLiveLbl.ZIndex = 6
+OptimizerLiveLbl.Parent = optCard
+registerThemeListener(function(t) OptimizerLiveLbl.TextColor3 = t.Accent end)
+
+-- Right Top Card: IMP (Standalone Velocity-Prediction Auto Parry)
+local impCard, setImpMasterUI = makeThemedCard(pCombat, "IMP (Velocity Prediction)", "⚡", 328, 12, 304, 154, impEnabled, function(v)
+	impEnabled = v
+	refreshCombatUI()
+	showNotify("IMP Auto Parry: " .. (v and "ON" or "OFF"), v and activeTheme.AccentGreen or activeTheme.TextMuted)
+end)
+
+local impDesc = Instance.new("TextLabel")
+impDesc.Size = UDim2.new(1, -24, 0, 48)
+impDesc.Position = UDim2.new(0, 12, 0, 42)
+impDesc.BackgroundTransparency = 1
+impDesc.Text = "Standalone velocity & acceleration trajectory predictor. Works independently without Slider Auto Parry enabled."
+impDesc.TextColor3 = activeTheme.TextMuted
+impDesc.TextSize = 11
+impDesc.TextWrapped = true
+impDesc.Font = Enum.Font.Gotham
+impDesc.TextXAlignment = Enum.TextXAlignment.Left
+impDesc.ZIndex = 6
+impDesc.Parent = impCard
+registerThemeListener(function(t) impDesc.TextColor3 = t.TextMuted end)
+
+local setImpCooldownSliderUI = makeThemedSlider(impCard, "IMP Cooldown", 104, MIN_COOLDOWN, MAX_COOLDOWN, impCooldown, "%.2fs", function(val)
+	impCooldown = math.floor(val * 100 + 0.5) / 100
+	setImpCooldownSliderUI(impCooldown)
+end)
+
+-- Right Bottom Card: Trigger Bot
+local tbCard, setTrigMasterUI = makeThemedCard(pCombat, "Trigger Bot", "🎯", 328, 176, 304, 134, triggerBotEnabled, function(v)
+	triggerBotEnabled = v
+	if not v then triggerBotAccum = 0 end
+	refreshCombatUI()
+	showNotify("Trigger Bot: " .. (v and "ON" or "OFF"), v and activeTheme.AccentGreen or activeTheme.TextMuted)
+end)
+
+setTriggerBotUI = function(v)
+	triggerBotEnabled = (v == true)
+	if setTrigMasterUI then setTrigMasterUI(triggerBotEnabled) end
+end
+
+local tbDesc = Instance.new("TextLabel")
+tbDesc.Size = UDim2.new(1, -24, 0, 36)
+tbDesc.Position = UDim2.new(0, 12, 0, 42)
+tbDesc.BackgroundTransparency = 1
+tbDesc.Text = "Spams selected Input Key/Click at 250 KPS while highlighted."
+tbDesc.TextColor3 = activeTheme.TextMuted
+tbDesc.TextSize = 11
+tbDesc.TextWrapped = true
+tbDesc.Font = Enum.Font.Gotham
+tbDesc.TextXAlignment = Enum.TextXAlignment.Left
+tbDesc.ZIndex = 6
+tbDesc.Parent = tbCard
+registerThemeListener(function(t) tbDesc.TextColor3 = t.TextMuted end)
+
+triggerBotKeyButton = Instance.new("TextButton")
+triggerBotKeyButton.Size = UDim2.new(1, -24, 0, 28)
+triggerBotKeyButton.Position = UDim2.new(0, 12, 0, 88)
+triggerBotKeyButton.Text = "Hotkey: " .. triggerBotKey.Name .. " (click to bind)"
+triggerBotKeyButton.TextSize = 11
+triggerBotKeyButton.Font = Enum.Font.GothamBold
+triggerBotKeyButton.ZIndex = 7
+triggerBotKeyButton.Parent = tbCard
+styleThemedButton(triggerBotKeyButton, false)
+triggerBotKeyButton.MouseButton1Click:Connect(function()
+	waitingForTriggerKey = true
+	triggerBotKeyButton.Text = "Press a key..."
+end)
+
+-- ============================================================================
+-- PAGE 2: BALL TRACKING
+-- ============================================================================
+local pTrack = pages["BallTracking"]
+local trackCard, _ = makeThemedCard(pTrack, "Ball Tracking & Curve", "◎", 16, 12, 310, 165, nil, nil)
+
+local setCurveTrackUI = makeThemedCheckbox(trackCard, "Track Curve / Warp", 48, antiCurveEnabled, function(v)
+	antiCurveEnabled = v
+	refreshCombatUI()
+	showNotify("Anti-Curve: " .. (v and "ON" or "OFF"), activeTheme.Accent)
+end)
+
+local trackInfo = Instance.new("TextLabel")
+trackInfo.Size = UDim2.new(1, -24, 0, 68)
+trackInfo.Position = UDim2.new(0, 12, 0, 82)
+trackInfo.BackgroundTransparency = 1
+trackInfo.Text = "Reads zoomies, assembly velocity, frame acceleration, ping/FPS lead, and target attributes across Balls and TrainingBalls for both Slider AP and IMP."
+trackInfo.TextColor3 = activeTheme.TextMuted
+trackInfo.TextSize = 12
+trackInfo.TextWrapped = true
+trackInfo.Font = Enum.Font.Gotham
+trackInfo.TextXAlignment = Enum.TextXAlignment.Left
+trackInfo.ZIndex = 6
+trackInfo.Parent = trackCard
+registerThemeListener(function(t) trackInfo.TextColor3 = t.TextMuted end)
+
+-- ============================================================================
+-- PAGE 3: RING & BUBBLE
+-- ============================================================================
+local pRing = pages["RingBubble"]
+local ringCard, setVisRingUI = makeThemedCard(pRing, "Parry Ring & Bubble", "◈", 16, 12, 300, 175, visualRingEnabled, function(v)
+	visualRingEnabled = v
+	setRingVisible(v)
+	refreshVisualsUI()
+	showNotify("Parry Ring: " .. (v and "ON" or "OFF"), activeTheme.Accent)
+end)
+
+local setMatchHlUI = makeThemedCheckbox(ringCard, "Match Highlight Color", 48, matchHighlightColor, function(v)
+	matchHighlightColor = v
+	refreshVisualsUI()
+	showNotify("Match Highlight: " .. (v and "ON" or "OFF"), activeTheme.Accent)
+end)
+
+local setRingStyleUI = makeThemedCycleRow(ringCard, "Ring Mode", 84, bubbleModeEnabled and "Bubble + Ring" or "Floor Ring", function()
+	bubbleModeEnabled = not bubbleModeEnabled
+	refreshVisualsUI()
+	if humanoidRootPart and humanoidRootPart.Parent then
+		updateVisualRing(humanoidRootPart.Position, distanceThreshold)
+	end
+end)
+
+local colorCard, _ = makeThemedCard(pRing, "Ring Color", "🎨", 328, 12, 304, 155, nil, nil)
+
+local setRingColorUI = makeThemedCycleRow(colorCard, "Color Preset", 48, COLOR_PRESETS[colorIndex].name, function()
+	colorIndex = (colorIndex % #COLOR_PRESETS) + 1
+	local preset = COLOR_PRESETS[colorIndex]
+	customRingColor = preset.color
+	refreshVisualsUI()
+	if humanoidRootPart and humanoidRootPart.Parent then
+		updateVisualRing(humanoidRootPart.Position, distanceThreshold)
+	end
+end)
+
+local ColorSwatch = Instance.new("Frame")
+ColorSwatch.Size = UDim2.new(1, -24, 0, 32)
+ColorSwatch.Position = UDim2.new(0, 12, 0, 96)
+ColorSwatch.BackgroundColor3 = customRingColor
+ColorSwatch.BorderSizePixel = 0
+ColorSwatch.ZIndex = 6
+ColorSwatch.Parent = colorCard
+Instance.new("UICorner", ColorSwatch).CornerRadius = UDim.new(0, 5)
+
+-- ============================================================================
+-- PAGE 4: VELOCITY HUD
+-- ============================================================================
+local pVel = pages["VelocityHUD"]
+local velCard, setVelMasterUI = makeThemedCard(pVel, "Ball Velocity Check", "⚡", 16, 12, 300, 175, velocityCheckEnabled, function(v)
+	velocityCheckEnabled = v
+	refreshCombatUI()
+	showNotify("Velocity Check: " .. (v and "ON" or "OFF"), v and activeTheme.AccentGreen or activeTheme.TextMuted)
+end)
+
+local setVelocityModeUI = makeThemedCycleRow(velCard, "Display Mode", 48, velocityCheckMode, function()
+	velocityCheckMode = (velocityCheckMode == "GUI") and "On Screen" or "GUI"
+	refreshCombatUI()
+	showNotify("Velocity Display: " .. velocityCheckMode, activeTheme.Accent)
+end)
+
+local VelocityCheckValueLbl = Instance.new("TextLabel")
+VelocityCheckValueLbl.Size = UDim2.new(1, -24, 0, 36)
+VelocityCheckValueLbl.Position = UDim2.new(0, 12, 0, 108)
+VelocityCheckValueLbl.BackgroundTransparency = 1
+VelocityCheckValueLbl.Text = "Velocity Check: OFF"
+VelocityCheckValueLbl.TextColor3 = activeTheme.Accent
+VelocityCheckValueLbl.TextSize = 15
+VelocityCheckValueLbl.Font = Enum.Font.GothamBold
+VelocityCheckValueLbl.TextXAlignment = Enum.TextXAlignment.Left
+VelocityCheckValueLbl.ZIndex = 6
+VelocityCheckValueLbl.Parent = velCard
+registerThemeListener(function(t) VelocityCheckValueLbl.TextColor3 = t.Accent end)
+
+-- ============================================================================
+-- PAGE 5: CONFIGS (Up to 5 Named Configs + Save / Load / Delete Confirmation)
+-- ============================================================================
+local pCfg = pages["Configs"]
+local cfgCreateCard, _ = makeThemedCard(pCfg, "Create / Save Config (Max 5)", "💾", 16, 12, 290, 185, nil, nil)
+
+local cfgHint = Instance.new("TextLabel")
+cfgHint.Size = UDim2.new(1, -24, 0, 34)
+cfgHint.Position = UDim2.new(0, 12, 0, 44)
+cfgHint.BackgroundTransparency = 1
+cfgHint.Text = "Name your preset below to save all toggles, sliders, IMP, Ping+FPS Optimizer, and theme."
+cfgHint.TextColor3 = activeTheme.TextMuted
+cfgHint.TextSize = 11
+cfgHint.TextWrapped = true
+cfgHint.Font = Enum.Font.Gotham
+cfgHint.TextXAlignment = Enum.TextXAlignment.Left
+cfgHint.ZIndex = 6
+cfgHint.Parent = cfgCreateCard
+registerThemeListener(function(t) cfgHint.TextColor3 = t.TextMuted end)
+
+local ConfigNameBox = Instance.new("TextBox")
+ConfigNameBox.Size = UDim2.new(1, -24, 0, 32)
+ConfigNameBox.Position = UDim2.new(0, 12, 0, 88)
+ConfigNameBox.BackgroundColor3 = activeTheme.BgControl
+ConfigNameBox.PlaceholderText = "Enter config name (e.g. Fast Clash)..."
+ConfigNameBox.PlaceholderColor3 = activeTheme.TextDim
+ConfigNameBox.Text = ""
+ConfigNameBox.TextColor3 = activeTheme.TextMain
+ConfigNameBox.TextSize = 12
+ConfigNameBox.Font = Enum.Font.GothamMedium
+ConfigNameBox.ClearTextOnFocus = false
+ConfigNameBox.ZIndex = 7
+ConfigNameBox.Parent = cfgCreateCard
+Instance.new("UICorner", ConfigNameBox).CornerRadius = UDim.new(0, 5)
+local cfgInputStroke = Instance.new("UIStroke", ConfigNameBox)
+cfgInputStroke.Color = activeTheme.Border
+cfgInputStroke.Thickness = 1
+
+registerThemeListener(function(t)
+	ConfigNameBox.BackgroundColor3 = t.BgControl
+	ConfigNameBox.PlaceholderColor3 = t.TextDim
+	ConfigNameBox.TextColor3 = t.TextMain
+	cfgInputStroke.Color = t.Border
+end)
+
+local SaveConfigBtn = Instance.new("TextButton")
+SaveConfigBtn.Size = UDim2.new(1, -24, 0, 32)
+SaveConfigBtn.Position = UDim2.new(0, 12, 0, 132)
+SaveConfigBtn.Text = "Save New Config (0/5)"
+SaveConfigBtn.TextSize = 12
+SaveConfigBtn.Font = Enum.Font.GothamBold
+SaveConfigBtn.ZIndex = 7
+SaveConfigBtn.Parent = cfgCreateCard
+styleThemedButton(SaveConfigBtn, true)
+
+local cfgListCard, _ = makeThemedCard(pCfg, "Saved Config Slots", "📂", 318, 12, 314, 290, nil, nil)
+
+local cfgSlotRows = {}
+for i = 1, MAX_CONFIG_SLOTS do
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -24, 0, 42)
+	row.Position = UDim2.new(0, 12, 0, 44 + (i - 1) * 47)
+	row.BackgroundColor3 = activeTheme.BgRow
+	row.BorderSizePixel = 0
+	row.ZIndex = 6
+	row.Parent = cfgListCard
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+	local rStroke = Instance.new("UIStroke", row)
+	rStroke.Color = activeTheme.Border
+	rStroke.Thickness = 1
+
+	local slotTitle = Instance.new("TextLabel")
+	slotTitle.Size = UDim2.new(0.48, 0, 1, 0)
+	slotTitle.Position = UDim2.new(0, 10, 0, 0)
+	slotTitle.BackgroundTransparency = 1
+	slotTitle.Text = "Slot " .. i .. " (Empty)"
+	slotTitle.TextColor3 = activeTheme.TextDim
+	slotTitle.TextSize = 12
+	slotTitle.Font = Enum.Font.GothamBold
+	slotTitle.TextXAlignment = Enum.TextXAlignment.Left
+	slotTitle.TextTruncate = Enum.TextTruncate.AtEnd
+	slotTitle.ZIndex = 7
+	slotTitle.Parent = row
+
+	local loadBtn = Instance.new("TextButton")
+	loadBtn.Size = UDim2.new(0, 56, 0, 26)
+	loadBtn.Position = UDim2.new(1, -124, 0.5, -13)
+	loadBtn.Text = "Load"
+	loadBtn.TextSize = 11
+	loadBtn.Font = Enum.Font.GothamBold
+	loadBtn.Visible = false
+	loadBtn.ZIndex = 7
+	loadBtn.Parent = row
+	styleThemedButton(loadBtn, true)
+
+	local delBtn = Instance.new("TextButton")
+	delBtn.Size = UDim2.new(0, 56, 0, 26)
+	delBtn.Position = UDim2.new(1, -62, 0.5, -13)
+	delBtn.Text = "Delete"
+	delBtn.TextSize = 11
+	delBtn.Font = Enum.Font.GothamBold
+	delBtn.Visible = false
+	delBtn.ZIndex = 7
+	delBtn.Parent = row
+	styleThemedButton(delBtn, "danger")
+
+	registerThemeListener(function(t)
+		row.BackgroundColor3 = t.BgRow
+		rStroke.Color = t.Border
+		slotTitle.TextColor3 = savedConfigs[i] and t.TextMain or t.TextDim
+	end)
+
+	cfgSlotRows[i] = {
+		row = row,
+		title = slotTitle,
+		loadBtn = loadBtn,
+		delBtn = delBtn,
+	}
+end
+
+-- ============================================================================
+-- PAGE 6: SETTINGS (UI Theme Switcher: Black & Red <-> Purple & Green)
+-- ============================================================================
+local pSet = pages["Settings"]
+local themeCard, _ = makeThemedCard(pSet, "Interface Theme", "🎨", 16, 12, 310, 195, nil, nil)
+
+local themeDesc = Instance.new("TextLabel")
+themeDesc.Size = UDim2.new(1, -24, 0, 44)
+themeDesc.Position = UDim2.new(0, 12, 0, 46)
+themeDesc.BackgroundTransparency = 1
+themeDesc.Text = "Switch between the classic Black & Red layout and the Purple & Green dashboard layout with live telemetry."
+themeDesc.TextColor3 = activeTheme.TextMuted
+themeDesc.TextSize = 11
+themeDesc.TextWrapped = true
+themeDesc.Font = Enum.Font.Gotham
+themeDesc.TextXAlignment = Enum.TextXAlignment.Left
+themeDesc.ZIndex = 6
+themeDesc.Parent = themeCard
+registerThemeListener(function(t) themeDesc.TextColor3 = t.TextMuted end)
+
+local RedThemeBtn = Instance.new("TextButton")
+RedThemeBtn.Size = UDim2.new(1, -24, 0, 34)
+RedThemeBtn.Position = UDim2.new(0, 12, 0, 100)
+RedThemeBtn.BackgroundColor3 = Color3.fromRGB(28, 18, 20)
+RedThemeBtn.Text = "Black & Red Theme"
+RedThemeBtn.TextColor3 = Color3.fromRGB(235, 32, 32)
+RedThemeBtn.TextSize = 12
+RedThemeBtn.Font = Enum.Font.GothamBold
+RedThemeBtn.ZIndex = 7
+RedThemeBtn.Parent = themeCard
+Instance.new("UICorner", RedThemeBtn).CornerRadius = UDim.new(0, 6)
+local redBtnStroke = Instance.new("UIStroke", RedThemeBtn)
+redBtnStroke.Color = Color3.fromRGB(235, 32, 32)
+redBtnStroke.Thickness = 1.5
+
+local PgThemeBtn = Instance.new("TextButton")
+PgThemeBtn.Size = UDim2.new(1, -24, 0, 34)
+PgThemeBtn.Position = UDim2.new(0, 12, 0, 144)
+PgThemeBtn.BackgroundColor3 = Color3.fromRGB(28, 21, 48)
+PgThemeBtn.Text = "Purple & Green Dashboard Theme"
+PgThemeBtn.TextColor3 = Color3.fromRGB(46, 224, 132)
+PgThemeBtn.TextSize = 12
+PgThemeBtn.Font = Enum.Font.GothamBold
+PgThemeBtn.ZIndex = 7
+PgThemeBtn.Parent = themeCard
+Instance.new("UICorner", PgThemeBtn).CornerRadius = UDim.new(0, 6)
+local pgBtnStroke = Instance.new("UIStroke", PgThemeBtn)
+pgBtnStroke.Color = Color3.fromRGB(156, 86, 255)
+pgBtnStroke.Thickness = 1.5
+
+applyTheme = function(themeKey)
+	local nextTheme = THEMES[themeKey]
+	if not nextTheme then return end
+	currentThemeKey = themeKey
+	activeTheme = nextTheme
+
+	local isPG = (themeKey == "PurpleGreen")
+	PgDashStrip.Visible = isPG
+	PageHolder.Position = isPG and UDim2.new(0, 0, 0, 66) or UDim2.new(0, 0, 0, 0)
+	PageHolder.Size = isPG and UDim2.new(1, 0, 1, -66) or UDim2.new(1, 0, 1, 0)
+
+	redBtnStroke.Thickness = (themeKey == "RedBlack") and 2 or 1
+	pgBtnStroke.Thickness = isPG and 2 or 1
+
+	for _, fn in ipairs(themeListeners) do
+		fn(activeTheme)
+	end
+end
+
+RedThemeBtn.MouseButton1Click:Connect(function()
+	applyTheme("RedBlack")
+	showNotify("Theme: Black & Red", activeTheme.Accent)
+end)
+
+PgThemeBtn.MouseButton1Click:Connect(function()
+	applyTheme("PurpleGreen")
+	showNotify("Theme: Purple & Green", activeTheme.Accent)
+end)
+
+-- ============================================================================
+-- PAGE 7: SHIELD GUARD
+-- ============================================================================
+local pGuard = pages["GuardFilter"]
+local guardCard, setShieldGuardUI = makeThemedCard(pGuard, "White Shield Guard", "❖", 16, 12, 300, 175, whiteShieldGuardEnabled, function(v)
+	whiteShieldGuardEnabled = v
+	recomputeHighlights()
+	refreshExploitsUI()
+	showNotify("White Shield Guard: " .. (v and "ON" or "OFF"), activeTheme.Accent)
+end)
+
+local guardDesc = Instance.new("TextLabel")
+guardDesc.Size = UDim2.new(1, -24, 0, 96)
+guardDesc.Position = UDim2.new(0, 12, 0, 52)
+guardDesc.BackgroundTransparency = 1
+guardDesc.Text = "Blocks white ability or shield highlights and shield icons from causing false parries while keeping real target lock-on active."
+guardDesc.TextColor3 = activeTheme.TextMuted
+guardDesc.TextSize = 12
+guardDesc.TextWrapped = true
+guardDesc.Font = Enum.Font.Gotham
+guardDesc.TextXAlignment = Enum.TextXAlignment.Left
+guardDesc.ZIndex = 6
+guardDesc.Parent = guardCard
+registerThemeListener(function(t) guardDesc.TextColor3 = t.TextMuted end)
+
+-- ============================================================================
+-- PAGE 8: REMOTES
+-- ============================================================================
+local pRem = pages["Remotes"]
+local remCard, _ = makeThemedCard(pRem, "Parry Remotes", "⚙", 16, 12, 300, 185, nil, nil)
+
+local RemoteStatusLbl = Instance.new("TextLabel")
+RemoteStatusLbl.Size = UDim2.new(1, -24, 0, 72)
+RemoteStatusLbl.Position = UDim2.new(0, 12, 0, 48)
+RemoteStatusLbl.BackgroundTransparency = 1
+RemoteStatusLbl.Text = "Hooked Remotes: Scanning..."
+RemoteStatusLbl.TextColor3 = activeTheme.TextMain
+RemoteStatusLbl.TextSize = 12
+RemoteStatusLbl.TextWrapped = true
+RemoteStatusLbl.Font = Enum.Font.GothamMedium
+RemoteStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+RemoteStatusLbl.ZIndex = 6
+RemoteStatusLbl.Parent = remCard
+registerThemeListener(function(t) RemoteStatusLbl.TextColor3 = t.TextMain end)
+
+local RescanBtn = Instance.new("TextButton")
+RescanBtn.Size = UDim2.new(1, -24, 0, 32)
+RescanBtn.Position = UDim2.new(0, 12, 0, 134)
+RescanBtn.Text = "Rescan Parry Remotes"
+RescanBtn.TextSize = 12
+RescanBtn.Font = Enum.Font.GothamBold
+RescanBtn.ZIndex = 7
+RescanBtn.Parent = remCard
+styleThemedButton(RescanBtn, false)
+RescanBtn.MouseButton1Click:Connect(function()
+	task.spawn(fetchParryAssets)
+	refreshExploitsUI()
+	showNotify("Rescanning Parry Remotes...", activeTheme.Accent)
+end)
+
+-- ============================================================================
+-- PAGE 9: SYSTEM
+-- ============================================================================
+local pSys = pages["System"]
+local sysCard1, _ = makeThemedCard(pSys, "Window Controls", "📁", 16, 12, 300, 175, nil, nil)
+
+local sysHint = Instance.new("TextLabel")
+sysHint.Size = UDim2.new(1, -24, 0, 62)
+sysHint.Position = UDim2.new(0, 12, 0, 48)
+sysHint.BackgroundTransparency = 1
+sysHint.Text = "Press Left or Right Ctrl to toggle visibility. Use '-' to minimize."
+sysHint.TextColor3 = activeTheme.TextMuted
+sysHint.TextSize = 12
+sysHint.TextWrapped = true
+sysHint.Font = Enum.Font.Gotham
+sysHint.TextXAlignment = Enum.TextXAlignment.Left
+sysHint.ZIndex = 6
+sysHint.Parent = sysCard1
+registerThemeListener(function(t) sysHint.TextColor3 = t.TextMuted end)
+
+local HideGuiBtn = Instance.new("TextButton")
+HideGuiBtn.Size = UDim2.new(1, -24, 0, 32)
+HideGuiBtn.Position = UDim2.new(0, 12, 0, 124)
+HideGuiBtn.Text = "Hide Window (Ctrl)"
+HideGuiBtn.TextSize = 12
+HideGuiBtn.Font = Enum.Font.GothamBold
+HideGuiBtn.ZIndex = 7
+HideGuiBtn.Parent = sysCard1
+styleThemedButton(HideGuiBtn, false)
+HideGuiBtn.MouseButton1Click:Connect(function()
+	MainWindow.Visible = false
+end)
+
+local sysCard2, _ = makeThemedCard(pSys, "Unload Script", "⚠", 328, 12, 304, 130, nil, nil)
+
+local UnloadPromptBtn = Instance.new("TextButton")
+UnloadPromptBtn.Size = UDim2.new(1, -24, 0, 34)
+UnloadPromptBtn.Position = UDim2.new(0, 12, 0, 56)
+UnloadPromptBtn.Text = "Unload Script"
+UnloadPromptBtn.TextSize = 12
+UnloadPromptBtn.Font = Enum.Font.GothamBold
+UnloadPromptBtn.ZIndex = 7
+UnloadPromptBtn.Parent = sysCard2
+styleThemedButton(UnloadPromptBtn, "danger")
+
+-- ============================================================================
+-- MODAL CONFIRMATION OVERLAYS (Unload + Config Delete Warning)
+-- ============================================================================
+local ConfirmOverlay = Instance.new("Frame")
+ConfirmOverlay.Size = UDim2.new(1, 0, 1, 0)
+ConfirmOverlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+ConfirmOverlay.BackgroundTransparency = 0.45
+ConfirmOverlay.Visible = false
+ConfirmOverlay.Active = true
+ConfirmOverlay.ZIndex = 30
+ConfirmOverlay.Parent = MainWindow
+Instance.new("UICorner", ConfirmOverlay).CornerRadius = UDim.new(0, 10)
+
+local ConfirmBox = Instance.new("Frame")
+ConfirmBox.Size = UDim2.new(0, 310, 0, 160)
+ConfirmBox.Position = UDim2.new(0.5, -155, 0.5, -80)
+ConfirmBox.BackgroundColor3 = activeTheme.BgCard
+ConfirmBox.ZIndex = 31
+ConfirmBox.Parent = ConfirmOverlay
+Instance.new("UICorner", ConfirmBox).CornerRadius = UDim.new(0, 8)
+local cStroke = Instance.new("UIStroke", ConfirmBox)
+cStroke.Color = activeTheme.Danger
+cStroke.Thickness = 1.2
+
+local ConfirmTitle = Instance.new("TextLabel")
+ConfirmTitle.Size = UDim2.new(1, -24, 0, 24)
+ConfirmTitle.Position = UDim2.new(0, 12, 0, 10)
+ConfirmTitle.BackgroundTransparency = 1
+ConfirmTitle.Text = "⚠ Warning"
+ConfirmTitle.TextColor3 = activeTheme.Danger
+ConfirmTitle.TextSize = 14
+ConfirmTitle.Font = Enum.Font.GothamBlack
+ConfirmTitle.TextXAlignment = Enum.TextXAlignment.Left
+ConfirmTitle.ZIndex = 32
+ConfirmTitle.Parent = ConfirmBox
+
+local ConfirmLbl = Instance.new("TextLabel")
+ConfirmLbl.Size = UDim2.new(1, -24, 0, 68)
+ConfirmLbl.Position = UDim2.new(0, 12, 0, 36)
+ConfirmLbl.BackgroundTransparency = 1
+ConfirmLbl.Text = ""
+ConfirmLbl.TextColor3 = activeTheme.TextMain
+ConfirmLbl.TextSize = 12
+ConfirmLbl.TextWrapped = true
+ConfirmLbl.Font = Enum.Font.GothamMedium
+ConfirmLbl.TextXAlignment = Enum.TextXAlignment.Left
+ConfirmLbl.ZIndex = 32
+ConfirmLbl.Parent = ConfirmBox
+
+local ConfirmYesBtn = Instance.new("TextButton")
+ConfirmYesBtn.Size = UDim2.new(0, 132, 0, 32)
+ConfirmYesBtn.Position = UDim2.new(0, 14, 1, -44)
+ConfirmYesBtn.Text = "Confirm"
+ConfirmYesBtn.TextSize = 12
+ConfirmYesBtn.Font = Enum.Font.GothamBold
+ConfirmYesBtn.ZIndex = 32
+ConfirmYesBtn.Parent = ConfirmBox
+styleThemedButton(ConfirmYesBtn, "danger")
+
+local ConfirmNoBtn = Instance.new("TextButton")
+ConfirmNoBtn.Size = UDim2.new(0, 132, 0, 32)
+ConfirmNoBtn.Position = UDim2.new(1, -146, 1, -44)
+ConfirmNoBtn.Text = "Cancel"
+ConfirmNoBtn.TextSize = 12
+ConfirmNoBtn.Font = Enum.Font.GothamBold
+ConfirmNoBtn.ZIndex = 32
+ConfirmNoBtn.Parent = ConfirmBox
+styleThemedButton(ConfirmNoBtn, false)
+
+registerThemeListener(function(t)
+	ConfirmBox.BackgroundColor3 = t.BgCard
+	cStroke.Color = t.Danger
+	ConfirmTitle.TextColor3 = t.Danger
+	ConfirmLbl.TextColor3 = t.TextMain
+end)
+
+local modalConfirmAction = nil
+
+local function openWarningModal(titleText, bodyText, yesLabel, onConfirm)
+	ConfirmTitle.Text = titleText
+	ConfirmLbl.Text = bodyText
+	ConfirmYesBtn.Text = yesLabel
+	modalConfirmAction = onConfirm
+	ConfirmOverlay.Visible = true
+end
+
+ConfirmNoBtn.MouseButton1Click:Connect(function()
+	pendingDeleteIndex = nil
+	modalConfirmAction = nil
+	ConfirmOverlay.Visible = false
+end)
+
+ConfirmYesBtn.MouseButton1Click:Connect(function()
+	ConfirmOverlay.Visible = false
+	if modalConfirmAction then
+		local fn = modalConfirmAction
+		modalConfirmAction = nil
+		fn()
+	end
+end)
+
+-- Wire Config Save / Load / Delete with Warning
+refreshConfigUI = function()
+	SaveConfigBtn.Text = string.format("Save New Config (%d/%d)", #savedConfigs, MAX_CONFIG_SLOTS)
+	for i = 1, MAX_CONFIG_SLOTS do
+		local entry = savedConfigs[i]
+		local slot = cfgSlotRows[i]
+		if entry then
+			slot.title.Text = string.format("%d. %s", i, entry.name)
+			slot.title.TextColor3 = activeTheme.TextMain
+			slot.loadBtn.Visible = true
+			slot.delBtn.Visible = true
+		else
+			slot.title.Text = string.format("Slot %d (Empty)", i)
+			slot.title.TextColor3 = activeTheme.TextDim
+			slot.loadBtn.Visible = false
+			slot.delBtn.Visible = false
+		end
+	end
+end
+
+SaveConfigBtn.MouseButton1Click:Connect(function()
+	local rawName = string.gsub(ConfigNameBox.Text or "", "^%s*(.-)%s*$", "%1")
+	if rawName == "" then
+		showNotify("Enter a config name first!", activeTheme.Danger)
+		return
+	end
+
+	local existingIdx = nil
+	for i, item in ipairs(savedConfigs) do
+		if string.lower(item.name) == string.lower(rawName) then
+			existingIdx = i
+			break
+		end
+	end
+
+	if existingIdx then
+		savedConfigs[existingIdx] = {
+			name = rawName,
+			data = captureCurrentConfigData(),
+		}
+		persistConfigsToDisk()
+		refreshConfigUI()
+		showNotify("Updated config: " .. rawName, activeTheme.AccentGreen)
+		return
+	end
+
+	if #savedConfigs >= MAX_CONFIG_SLOTS then
+		showNotify("Max 5 configs reached! Delete one first.", activeTheme.Danger)
+		return
+	end
+
+	table.insert(savedConfigs, {
+		name = rawName,
+		data = captureCurrentConfigData(),
+	})
+	ConfigNameBox.Text = ""
+	persistConfigsToDisk()
+	refreshConfigUI()
+	showNotify("Saved config: " .. rawName, activeTheme.AccentGreen)
+end)
+
+for i = 1, MAX_CONFIG_SLOTS do
+	local slot = cfgSlotRows[i]
+	slot.loadBtn.MouseButton1Click:Connect(function()
+		local entry = savedConfigs[i]
+		if not entry then return end
+		applyConfigData(entry.data)
+		showNotify("Loaded config: " .. entry.name, activeTheme.AccentGreen)
+	end)
+
+	slot.delBtn.MouseButton1Click:Connect(function()
+		local entry = savedConfigs[i]
+		if not entry then return end
+		pendingDeleteIndex = i
+		openWarningModal(
+			"⚠ Delete Config Warning",
+			string.format("Are you sure you want to delete the config \"%s\"?\nThis action cannot be undone.", entry.name),
+			"Yes, Delete",
+			function()
+				if pendingDeleteIndex and savedConfigs[pendingDeleteIndex] then
+					local deletedName = savedConfigs[pendingDeleteIndex].name
+					table.remove(savedConfigs, pendingDeleteIndex)
+					pendingDeleteIndex = nil
+					persistConfigsToDisk()
+					refreshConfigUI()
+					showNotify("Deleted config: " .. deletedName, activeTheme.Danger)
+				end
+			end
+		)
+	end)
+end
+
+-- ============================================================================
+-- UI REFRESH FUNCTIONS & UNLOAD HANDLER
+-- ============================================================================
+refreshCombatUI = function()
+	if setAutoParryMasterUI then setAutoParryMasterUI(autoParryEnabled) end
+	if setImpMasterUI then setImpMasterUI(impEnabled) end
+	if setOptimizerMasterUI then setOptimizerMasterUI(apPingFpsOptimizerEnabled) end
+	if setTrigMasterUI then setTrigMasterUI(triggerBotEnabled) end
+	if setVelMasterUI then setVelMasterUI(velocityCheckEnabled) end
+	setAntiCurveUI(antiCurveEnabled)
+	setCurveTrackUI(antiCurveEnabled)
+	setVelocityModeUI(velocityCheckMode)
+	if triggerBotKeyButton and not waitingForTriggerKey then
+		triggerBotKeyButton.Text = "Hotkey: " .. triggerBotKey.Name .. " (click to bind)"
+	end
+	setClickMethodUI(activeClickMethod)
+	setParryMethodUI(activeParryMethod)
+	setDistSliderUI(distanceThreshold)
+	setCooldownSliderUI(parryCooldown)
+	setImpCooldownSliderUI(impCooldown)
+	setSpeedDivSliderUI(speedDivisorMultiplier)
+
+	local modeStr = "OFF"
+	if autoParryEnabled and impEnabled then
+		modeStr = "SLIDER + IMP"
+	elseif impEnabled then
+		modeStr = "IMP ONLY"
+	elseif autoParryEnabled then
+		modeStr = "SLIDER AP"
+	end
+	DashModePill.Text = "ACTIVE ENGINE: " .. modeStr
+
+	if not apPingFpsOptimizerEnabled then
+		OptimizerLiveLbl.Text = "State: Disabled (Standard Timing)"
+	end
+
+	if not velocityCheckEnabled then
+		VelocityCheckValueLbl.Text = "Velocity Check: OFF"
+		ScreenVelLabel.Visible = false
+	elseif velocityCheckMode == "On Screen" then
+		VelocityCheckValueLbl.Text = "Showing On Screen"
+		ScreenVelLabel.Visible = true
+	else
+		ScreenVelLabel.Visible = false
+	end
+end
+
+refreshVisualsUI = function()
+	if setVisRingUI then setVisRingUI(visualRingEnabled) end
+	setMatchHlUI(matchHighlightColor)
+	setRingStyleUI(bubbleModeEnabled and "Bubble + Ring" or "Floor Ring")
+	setRingColorUI(COLOR_PRESETS[colorIndex].name)
+	ColorSwatch.BackgroundColor3 = customRingColor
+end
+
+refreshExploitsUI = function()
+	if setShieldGuardUI then setShieldGuardUI(whiteShieldGuardEnabled) end
+	local count = 0
+	for _ in pairs(parryFetchState.hookedRemotes) do
+		count += 1
+	end
+	RemoteStatusLbl.Text = string.format("ParryFunction: %s\nParryRemote: %s\nHooked Remotes: %d",
+		parryFetchState.ParryFunction and "Ready" or "Fallback",
+		parryFetchState.ParryRemote and "Ready" or "Fallback",
+		count
+	)
+end
+
+local function performUnload()
+	isUnloaded = true
+	triggerBotEnabled = false
+	velocityCheckEnabled = false
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	for _, state in pairs(ballStateCache) do
+		if state.targetConn and state.targetConn.Connected then
+			state.targetConn:Disconnect()
+		end
+	end
+	table.clear(ballStateCache)
+	table.clear(connections)
+	table.clear(trackedHighlights)
+	if ringFolder then ringFolder:Destroy() end
+	if ScreenVelLabel then ScreenVelLabel:Destroy() end
+	ScreenGui:Destroy()
+end
+
+WinMinBtn.MouseButton1Click:Connect(function()
+	MainWindow.Visible = false
+end)
+
+local function promptUnloadWarning()
+	openWarningModal(
+		"⚠ Unload Script",
+		"Are you sure you want to unload?\nThis disconnects loops, removes visuals, and stops all auto parries.",
+		"Unload",
+		performUnload
+	)
+end
+
+WinCloseBtn.MouseButton1Click:Connect(promptUnloadWarning)
+UnloadPromptBtn.MouseButton1Click:Connect(promptUnloadWarning)
+
+setDetectionDistance = function(newDist)
+	distanceThreshold = math.floor(math.clamp(newDist, MIN_DIST, MAX_DIST) * 10 + 0.5) / 10
+	setDistSliderUI(distanceThreshold)
+end
+
+setParryCooldown = function(newCd)
+	parryCooldown = math.floor(math.clamp(newCd, MIN_COOLDOWN, MAX_COOLDOWN) * 100 + 0.5) / 100
+	setCooldownSliderUI(parryCooldown)
+end
+
+setImpCooldown = function(newCd)
+	impCooldown = math.floor(math.clamp(newCd, MIN_COOLDOWN, MAX_COOLDOWN) * 100 + 0.5) / 100
+	setImpCooldownSliderUI(impCooldown)
+end
+
+refreshCombatUI()
+refreshVisualsUI()
+refreshExploitsUI()
+refreshConfigUI()
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if isUnloaded then return end
+
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		if waitingForTriggerKey then
+			if input.KeyCode ~= Enum.KeyCode.Unknown then
+				triggerBotKey = input.KeyCode
+				waitingForTriggerKey = false
+				triggerBotKeyButton.Text = "Hotkey: " .. triggerBotKey.Name .. " (click to bind)"
+				showNotify("Trigger Bot key: " .. triggerBotKey.Name, activeTheme.Accent)
+			end
+			return
+		end
+		if input.KeyCode == triggerBotKey then
+			triggerBotEnabled = not triggerBotEnabled
+			setTriggerBotUI(triggerBotEnabled)
+			showNotify("Trigger Bot: " .. (triggerBotEnabled and "ON" or "OFF"), triggerBotEnabled and activeTheme.AccentGreen or activeTheme.TextMuted)
+			return
+		end
+	end
+
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+		MainWindow.Visible = not MainWindow.Visible
+	end
+end))
+
+-- ============================================================================
+-- PING + FPS OPTIMIZER & BALL KINEMATICS
+-- ============================================================================
+local function getRealBalls()
+	local balls = {}
+	local ballsFolder = Workspace:FindFirstChild("Balls")
+	if ballsFolder then
+		for _, child in ipairs(ballsFolder:GetChildren()) do
+			if child:IsA("BasePart") then
+				table.insert(balls, child)
+			end
+		end
+	end
+	local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+	if trainingFolder then
+		for _, child in ipairs(trainingFolder:GetChildren()) do
+			if child:IsA("BasePart") then
+				table.insert(balls, child)
+			end
+		end
+	end
+	return balls
+end
+
+local function ensureBallState(ball)
+	if not ballStateCache[ball] then
+		ballStateCache[ball] = {
+			lerpRadians = 0,
+			lastWarping = 0,
+			lastPos = ball.Position,
+			lastVel = Vector3.zero,
+			accel = Vector3.zero,
+			parriedForTarget = false,
+			impParriedForTarget = false,
+			lastTarget = tostring(ball:GetAttribute("target") or ""),
+			targetConn = ball:GetAttributeChangedSignal("target"):Connect(function()
+				local s = ballStateCache[ball]
+				if s then
+					local newTarget = tostring(ball:GetAttribute("target") or "")
+					if newTarget ~= s.lastTarget then
+						s.lastTarget = newTarget
+						s.parriedForTarget = false
+						s.impParriedForTarget = false
+					end
+				end
+			end),
+		}
+	end
+	return ballStateCache[ball]
+end
+
+local function getBallKinematics(ball, state, dt)
+	local zoomies = ball:FindFirstChild("zoomies")
+	local vel = Vector3.zero
+	if zoomies and typeof(zoomies.VectorVelocity) == "Vector3" and zoomies.VectorVelocity.Magnitude > 0.1 then
+		vel = zoomies.VectorVelocity
+	else
+		vel = ball.AssemblyLinearVelocity
+	end
+
+	if state and state.lastPos and dt and dt > 0.0001 then
+		local deltaVel = (ball.Position - state.lastPos) / dt
+		if deltaVel.Magnitude > vel.Magnitude * 1.05 and deltaVel.Magnitude < 6000 then
+			vel = deltaVel
+		end
+	end
+
+	local accel = Vector3.zero
+	if state and dt and dt > 0.0001 then
+		local rawAccel = (vel - state.lastVel) / dt
+		accel = state.accel:Lerp(rawAccel, 0.35)
+		state.lastVel = vel
+		state.accel = accel
+		state.lastPos = ball.Position
+	end
+
+	return vel, vel.Magnitude, accel
+end
+
+local function getClosingSpeed(ballPos, ballVel, rootPos, rootVel)
+	local toPlayer = rootPos - ballPos
+	local dist = toPlayer.Magnitude
+	if dist <= 0.001 then
+		return ballVel.Magnitude
+	end
+	local dirToPlayer = toPlayer / dist
+	local closing = (ballVel - rootVel):Dot(dirToPlayer)
+	return math.max(closing, ballVel.Magnitude * 0.78, 1)
+end
+
+local cachedPingMs = 60
+local lastPingCheck = 0
+local function getPingMs()
+	local now = os.clock()
+	if (now - lastPingCheck) < 0.25 then
+		return cachedPingMs
+	end
+	lastPingCheck = now
+
+	local net = Stats:FindFirstChild("Network")
+	local item = net and net:FindFirstChild("ServerStatsItem")
+	local pingStat = item and item:FindFirstChild("Data Ping")
+	if pingStat and typeof(pingStat.GetValue) == "function" then
+		cachedPingMs = pingStat:GetValue()
+	end
+	return cachedPingMs
+end
+
+-- AP Ping + FPS Optimizer calculation:
+-- <= 65ms ping and >= 85 FPS -> Optimal / Fast crisp reaction (0 extra early offset)
+-- > 65ms ping (especially 100+ ping) -> Adds early latency compensation so clicks register on time
+-- < 85 FPS (e.g., 70 FPS or lower) -> Adds frame-interval early lead so frame drops never cause late clicks
+local function getPingFpsOptimization(pingMs, fps)
+	if not apPingFpsOptimizerEnabled then
+		return {
+			extraLeadSec = 0,
+			rangeScale = 1.0,
+			statusLabel = "Disabled",
+		}
+	end
+
+	local safePing = math.max(pingMs or 60, 1)
+	local safeFps = math.max(fps or 120, 10)
+
+	local pingExtraSec = 0
+	if safePing > 65 then
+		local excessPing = safePing - 65
+		-- Ramps smoothly above 65ms, with extra boost at 100+ ping
+		local boostFactor = (safePing >= 100) and 1.35 or 1.05
+		pingExtraSec = (excessPing / 1000) * boostFactor
+	end
+
+	local fpsExtraSec = 0
+	if safeFps < 85 then
+		local frameTime = 1 / safeFps
+		local baselineFrameTime = 1 / 85
+		-- Compensates for slower frame pacing (e.g. ~70 FPS or lower)
+		fpsExtraSec = math.max(0, (frameTime - baselineFrameTime) * 3.2)
+	end
+
+	local totalExtraLeadSec = math.clamp(pingExtraSec + fpsExtraSec, 0, 0.28)
+	local rangeScale = 1.0 + math.clamp(totalExtraLeadSec * 1.45, 0, 0.42)
+
+	local label = "Optimal (Fast)"
+	if safePing >= 100 and safeFps < 85 then
+		label = string.format("High Ping + Low FPS (+%dms)", math.floor(totalExtraLeadSec * 1000 + 0.5))
+	elseif safePing >= 100 then
+		label = string.format("100+ Ping Lead (+%dms)", math.floor(totalExtraLeadSec * 1000 + 0.5))
+	elseif safePing > 65 then
+		label = string.format("Moderate Ping (+%dms)", math.floor(totalExtraLeadSec * 1000 + 0.5))
+	elseif safeFps < 85 then
+		label = string.format("Low FPS Lead (+%dms)", math.floor(totalExtraLeadSec * 1000 + 0.5))
+	end
+
+	return {
+		extraLeadSec = totalExtraLeadSec,
+		rangeScale = rangeScale,
+		statusLabel = label,
+	}
+end
+
+-- Improved Slider Distance Auto-Calibration (integrated with AP Ping+FPS Optimizer)
+local function computeCalibratedSliderDistance(effectiveSpeed, closingSpeed, pingMs, fps, dt)
+	local speed = math.max(effectiveSpeed or 0, closingSpeed or 0, 0)
+	local pingSec = math.clamp((pingMs or 60) / 1000, 0.015, 0.35)
+	local frameSec = math.clamp(dt or 0.016, 0.002, 0.05)
+	local divisor = math.max(speedDivisorMultiplier, 0.25)
+	local opt = getPingFpsOptimization(pingMs, fps)
+
+	local normalizedSpd = math.clamp(speed / 1600, 0, 1.25)
+	local baseLeadSec = (pingMs <= 65 and fps >= 85) and 0.138 or 0.148
+	local leadWindowSec = baseLeadSec + (normalizedSpd * 0.135) + (pingSec * 1.1) + frameSec + opt.extraLeadSec
+	local velocityDist = ((speed * leadWindowSec) / divisor) * opt.rangeScale
+	return math.clamp(velocityDist, AUTO_DETECT_MIN, AUTO_DETECT_MAX)
+end
+
+-- IMP (Improved Auto Parry) Standalone Velocity Trajectory Prediction (integrated with AP Ping+FPS Optimizer)
+local function shouldIMPParry(ball, state, rootPos, rootVel, ballVel, ballSpeed, ballAccel, pingMs, fps, dt)
+	local toPlayer = rootPos - ball.Position
+	local dist = toPlayer.Magnitude
+	if dist <= 0.001 then
+		return true
+	end
+
+	local dirToPlayer = toPlayer / dist
+	local relVel = ballVel - rootVel
+	local closingSpeed = math.max(relVel:Dot(dirToPlayer), ballSpeed * 0.75, 1)
+	local opt = getPingFpsOptimization(pingMs, fps)
+
+	local pingSec = math.clamp((pingMs or 60) / 1000, 0.015, 0.35)
+	local frameSec = math.clamp(dt or 0.016, 0.002, 0.05)
+	local baseReaction = (pingMs <= 65 and fps >= 85) and 0.128 or 0.138
+	local horizon = pingSec + frameSec + baseReaction + opt.extraLeadSec + math.clamp(ballSpeed / 2200, 0, 0.11)
+
+	local accelProj = math.clamp(ballAccel:Dot(dirToPlayer), -800, 1800)
+	local predictedTravel = (closingSpeed * horizon) + (0.5 * accelProj * horizon * horizon)
+	local predictedRemainingDist = dist - predictedTravel
+
+	local timeToImpact = dist / math.max(closingSpeed + (accelProj * 0.25 * horizon), 1)
+	local triggerTTI = 0.148 + pingSec + frameSec + opt.extraLeadSec + math.clamp(ballSpeed / 3000, 0, 0.08)
+
+	local hitRadius = (6.5 + math.clamp(ballSpeed * 0.004, 0, 7.5)) * opt.rangeScale
+
+	return (predictedRemainingDist <= hitRadius) or (timeToImpact <= triggerTTI)
+end
+
+local function isBallCurved(ball, state, rootPos, velocity, speed, dist, pingMs)
+	if not ball or not rootPos or speed <= 1 or dist <= 0.001 then
+		return false
+	end
+	if dist <= 24.0 and speed >= 65 then
+		return false
+	end
+	local velUnit = velocity.Unit
+	local toPlayer = (rootPos - ball.Position) / dist
+	local dot = toPlayer:Dot(velUnit)
+	local pingThreshold = 0.32 - (pingMs / 1000)
+
+	local clampedDot = math.clamp(dot, -1, 1)
+	local radians = math.rad(math.asin(clampedDot))
+	state.lerpRadians = state.lerpRadians + (radians - state.lerpRadians) * 0.8
+
+	if state.lerpRadians < 0.015 then
+		state.lastWarping = tick()
+	end
+
+	local reachTime = dist / math.max(speed, 1)
+	if (tick() - state.lastWarping) < (reachTime * 0.28) then
+		return true
+	end
+
+	return dot < pingThreshold
+end
+
+local function canParryCharacter()
+	if not character or not character.Parent or not humanoidRootPart or not humanoidRootPart.Parent then
+		return false
+	end
+	if character:GetAttribute("Stunned") or character:GetAttribute("DoNotParry") then
+		return false
+	end
+	if humanoidRootPart:FindFirstChild("SingularityCape") then
+		return false
+	end
+	return true
+end
+
+local function emitRawParryTap()
+	totalKeystrokesSent += 1
+	if activeClickMethod == "Mouse Left Click" then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+		end)
+		return
+	end
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, PARRY_KEY, false, game)
+		VirtualInputManager:SendKeyEvent(false, PARRY_KEY, false, game)
+	end)
+	if typeof(keypress) == "function" and typeof(keyrelease) == "function" then
+		pcall(function()
+			keypress(PARRY_KEY_HEX)
+			keyrelease(PARRY_KEY_HEX)
+		end)
+	end
+end
+
+local function executeParryEngine(methodName)
+	totalParryActivations += 1
+	if methodName == "OldMethod" or methodName == "InputSpam" then
+		singleClickTap()
+		return true
+	elseif methodName == "GuiClick" then
+		singleBlockTap()
+		return true
+	elseif methodName == "Achaotic" then
+		local camera = Workspace.CurrentCamera
+		if parryFetchState.ParryFunction and parryFetchState.ParryRemote and camera then
+			local firedRemote = false
+			pcall(function()
+				local uuid = debug.getupvalue(parryFetchState.ParryFunction, 8)
+				local hashTable = debug.getupvalue(parryFetchState.ParryFunction, 5)
+				local hash = hashTable and hashTable[3]
+				local playerScreenPos = {}
+				local aliveFolder = Workspace:FindFirstChild("Alive")
+				if aliveFolder then
+					for _, charModel in ipairs(aliveFolder:GetChildren()) do
+						if charModel.PrimaryPart then
+							playerScreenPos[charModel.Name] = camera:WorldToScreenPoint(charModel.PrimaryPart.Position)
+						end
+					end
+				end
+				local mouseLoc = UserInputService:GetMouseLocation()
+				if uuid and hash then
+					parryFetchState.ParryRemote:FireServer(
+						uuid,
+						hash,
+						parryFetchState.ParryIndex,
+						camera.CFrame,
+						playerScreenPos,
+						{ mouseLoc.X, mouseLoc.Y },
+						false
+					)
+					firedRemote = true
+				end
+			end)
+			if firedRemote then return true end
+		end
+		singleClickTap()
+		return true
+	elseif methodName == "ClosetGG" then
+		local camera = Workspace.CurrentCamera
+		if next(parryFetchState.hookedRemotes) ~= nil then
+			local firedRemote = false
+			pcall(function()
+				local playerScreenPos = {}
+				local aliveFolder = Workspace:FindFirstChild("Alive")
+				if aliveFolder and camera then
+				for _, charModel in ipairs(aliveFolder:GetChildren()) do
+	if charModel.PrimaryPart then
+		playerScreenPos[charModel.Name] = camera:WorldToScreenPoint(charModel.PrimaryPart.Position)
+	end
+end
